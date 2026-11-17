@@ -154,6 +154,7 @@ export const policies = {
   store_messenger_conversations: denied(),
   store_messenger_messages: denied(),
   store_messenger_webhook_inbox: denied(),
+  store_messenger_unsent: denied(),
 };
 
 export function policyFor(table) {

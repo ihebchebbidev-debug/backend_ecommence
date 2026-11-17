@@ -43,3 +43,38 @@ test('reply length: Instagram refuses 1,000 characters or more, Messenger allows
   assert.equal(maxTextFor('instagram'), 1000);
   assert.equal(maxTextFor('messenger'), 2000);
 });
+test('review 2026-11-17: return addresses, ads without title, unsent messages, quick replies', async () => {
+  const { parseWebhook, cleanQuickReplies } = await import('../src/lib/messenger.js');
+  const env = { NODE_ENV: 'production', PUBLIC_STOREFRONT_URL: 'https://e-commence.shop' };
+  assert.equal(allowedReturnUrl('https://someone.lovable.app/app', env), null, 'preview hosts are opt-in');
+  assert.ok(allowedReturnUrl('https://someone.lovable.app/app', { ...env, MESSENGER_ALLOW_PREVIEW_ORIGINS: 'true' }));
+  assert.ok(allowedReturnUrl('ecommence:///messenger?x=1', env));
+  assert.equal(allowedReturnUrl('ecommence://orders', env), null, 'the phone app may only return to its Messenger screen');
+  const evs = parseWebhook({ object: 'page', entry: [{ id: 'P1', messaging: [
+    { sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: 1, message: { mid: 'a', text: 'hi', referral: { source: 'ADS', ad_id: 'AD9' } } },
+    { sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: 2, message: { mid: 'a', is_deleted: true } },
+  ] }] });
+  assert.deepEqual(evs[0].ad, { product_id: null, name: null, image_url: null, ad_id: 'AD9' });
+  assert.deepEqual(evs[1], { kind: 'deleted', channel: 'messenger', accountId: 'P1', mid: 'a' });
+  assert.equal(cleanQuickReplies(JSON.stringify(Array.from({ length: 21 }, () => ({ text: 'x' })))), null);
+  assert.equal(cleanQuickReplies('[{"id":"a","label":"L","text":"' + 'x'.repeat(1001) + '"}]'), null);
+  assert.equal(cleanQuickReplies('[{"id":"a","text":"Bonjour"}]'), '[{"id":"a","label":"Bonjour","text":"Bonjour"}]');
+});
+
+test('attachments: locations, stickers, stories and unknown types are kept, never silently dropped', async () => {
+  const { normalizeAttachment, parseWebhook, previewText } = await import('../src/lib/messenger.js');
+  assert.deepEqual(normalizeAttachment({ type: 'location', payload: { coordinates: { lat: 36.8, long: 10.18 } } }), { type: 'location', lat: 36.8, lng: 10.18, title: null });
+  assert.deepEqual(normalizeAttachment({ type: 'location', payload: { coordinates: { lat: 999, long: 10 } } }), { type: 'unsupported' });
+  assert.deepEqual(normalizeAttachment({ type: 'image', payload: { url: 'https://x/s.png', sticker_id: 1 } }), { type: 'sticker', url: 'https://x/s.png', sticker_id: '1' });
+  assert.deepEqual(normalizeAttachment({ type: 'image', payload: { url: 'http://insecure/a.png' } }), { type: 'unsupported' });
+  assert.deepEqual(normalizeAttachment({ type: 'story_mention', payload: { url: 'https://x/st' } }), { type: 'story_mention', url: 'https://x/st' });
+  const [ev] = parseWebhook({ object: 'instagram', entry: [{ id: 'IG', messaging: [{ sender: { id: 'c' }, recipient: { id: 'IG' }, timestamp: 1, message: { mid: 'm', reply_to: { story: { url: 'https://x/story' } }, attachments: [{ type: 'a' }, { type: 'b' }] } }] }] });
+  assert.deepEqual(ev.attachments, [{ type: 'story_reply', url: 'https://x/story' }, { type: 'unsupported' }]);
+  assert.equal(previewText('', [{ type: 'location', lat: 1, lng: 2 }]), '📍');
+  const [edit, react] = parseWebhook({ object: 'page', entry: [{ id: 'P', messaging: [
+    { sender: { id: 'c' }, recipient: { id: 'P' }, timestamp: 1, message_edit: { mid: 'm1', text: 'new', num_edit: 3 } },
+    { sender: { id: 'c' }, recipient: { id: 'P' }, timestamp: 2, reaction: { mid: 'm2', action: 'unreact' } },
+  ] }] });
+  assert.deepEqual([edit.kind, edit.text, edit.version], ['edit', 'new', 3]);
+  assert.deepEqual([react.kind, react.emoji], ['reaction', null]);
+});

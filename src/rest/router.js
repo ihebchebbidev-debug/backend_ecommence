@@ -11,6 +11,7 @@ import { expectedSchema } from '../db/schemaModel.js';
 import { metaSettingWritable, metaWritePredicate } from './metaWriteGuard.js';
 import { validateLandingContent } from '../lib/salesLanding.js';
 import { cleanValueDetails } from '../lib/productOptions.js';
+import { cleanQuickReplies, QUICK_REPLIES_KEY } from '../lib/messenger.js';
 
 export const restRouter = express.Router();
 
@@ -516,6 +517,12 @@ async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
   if (table === 'products' && row?.content_blocks != null) validateLandingContent({ blocks: row.content_blocks });
   if (table === 'product_options' && row && 'value_details' in row) row.value_details = cleanValueDetails(parseDetails(row.value_details), row.values ?? await currentOptionValues(ctx, row, query));
   if (table === 'store_settings' && !metaSettingWritable(row)) throw forbidden('Use the protected Meta configuration endpoint');
+  // Messenger quick replies: at most 20, each {id, label, text} with text up to 1000 characters.
+  if (table === 'store_settings' && row?.key === QUICK_REPLIES_KEY && 'value' in row) {
+    const clean = cleanQuickReplies(row.value);
+    if (clean == null) throw badRequest('Réponses rapides invalides (20 au maximum, texte de 1000 caractères au maximum)', { code: 'QUICK_REPLIES_INVALID' });
+    row.value = clean;
+  }
   if (ctx.isServiceRole) return;
   if (policy.scope === 'denied') throw forbidden(`table "${table}" is not writable over the data API`);
   if (await ctx.isSuperAdmin()) return;

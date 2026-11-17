@@ -2,6 +2,7 @@
 // Store-management functions live in ./stores.js only — they used to be
 // duplicated here and were silently shadowed by that file in the registry.
 import { forbidden, unauthorized } from '../lib/errors.js';
+import { assertHuman } from '../auth/humanCheck.js';
 
 export default {
   /** ensure_user_profile(p_email?, p_full_name?, p_country?) → { status }[] */
@@ -33,6 +34,7 @@ export default {
 
   /** agent_login(p_username, p_password_hash) → Json session info */
   async agent_login({ p_username, p_password_hash }, ctx) {
+    assertHuman({ headers: ctx.requestHeaders || {}, ip: ctx.requestIp });
     const member = await ctx.one(
       `SELECT id, store_id, name, role, permissions, status
        FROM public.team_members WHERE (lower(username) = lower($1) OR lower(email) = lower($1) OR phone = $1) AND password_hash = $2`,

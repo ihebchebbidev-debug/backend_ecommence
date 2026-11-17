@@ -101,3 +101,19 @@ CREATE TABLE IF NOT EXISTS public.store_messenger_webhook_inbox (
   CONSTRAINT store_messenger_webhook_inbox_pkey PRIMARY KEY ("id")
 );
 CREATE INDEX IF NOT EXISTS store_messenger_webhook_inbox_pending_idx ON public.store_messenger_webhook_inbox (received_at) WHERE processed_at IS NULL;
+
+-- 2026-11-17 review: unsent messages, single-use hand-off claim, older chats import.
+ALTER TABLE public.store_messenger_messages ADD COLUMN IF NOT EXISTS "deleted_at" timestamptz;
+ALTER TABLE public.store_messenger_oauth ADD COLUMN IF NOT EXISTS "claimed_at" timestamptz;
+ALTER TABLE public.store_messenger_connections ADD COLUMN IF NOT EXISTS "history_imported_at" timestamptz;
+
+-- 2026-11-17 second review: customer edits and reactions, unsent ids remembered for out-of-order delivery.
+ALTER TABLE public.store_messenger_messages ADD COLUMN IF NOT EXISTS "edited_at" timestamptz;
+ALTER TABLE public.store_messenger_messages ADD COLUMN IF NOT EXISTS "edit_count" integer;
+ALTER TABLE public.store_messenger_messages ADD COLUMN IF NOT EXISTS "reaction" text;
+CREATE TABLE IF NOT EXISTS public.store_messenger_unsent (
+  "store_id"   uuid NOT NULL REFERENCES public.platform_stores(id) ON DELETE CASCADE,
+  "mid"        text NOT NULL,
+  "created_at" timestamptz DEFAULT now() NOT NULL,
+  CONSTRAINT store_messenger_unsent_pkey PRIMARY KEY ("store_id", "mid")
+);

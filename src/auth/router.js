@@ -11,6 +11,7 @@ import { asyncHandler, ApiError, badRequest, unauthorized } from '../lib/errors.
 import { sendMail, recoveryEmail, confirmationEmail } from '../lib/mailer.js';
 import { otpRequirements, issueOtp, verifyOtp, pickChannel, normalizePhone, mask, assertPurpose } from './otp.js';
 import { registerGoogleAuth } from './google.js';
+import { registerHumanCheck, assertHuman } from './humanCheck.js';
 
 export const authRouter = express.Router();
 
@@ -116,6 +117,9 @@ async function createAccount({ email, password, data, phone, verifiedPhone, prov
 }
 
 // ── Verification codes ───────────────────────────────────────────────
+registerHumanCheck(authRouter);
+const human = (req) => assertHuman({ headers: req.headers, ip: req.ctx?.requestIp || req.ip });
+
 authRouter.get('/otp/settings', asyncHandler(async (_req, res) => res.json(await otpRequirements())));
 
 authRouter.post(
@@ -123,6 +127,7 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const { purpose, channel, email, phone, password } = req.body || {};
     assertPurpose(purpose);
+    if (purpose !== 'reset') human(req);
     const ip = req.ctx?.requestIp || req.ip;
     if (purpose === 'signup') {
       if (channel === 'sms') {
@@ -152,6 +157,7 @@ authRouter.post(
   '/otp/signin',
   asyncHandler(async (req, res) => {
     const { email, password, code } = req.body || {};
+    human(req);
     const user = await checkPassword(email, password);
     const pick = await pickChannel('signin', user);
     if (pick) await verifyOtp({ purpose: 'signin', ...pick, code });
@@ -185,6 +191,7 @@ authRouter.post(
   '/signup',
   asyncHandler(async (req, res) => {
     let { email, password, data = {}, phone } = req.body || {};
+    human(req);
     if (!email && !phone) throw badRequest('Email or phone is required', { code: 'validation_failed' });
     if (!password || String(password).length < 6)
       throw new ApiError(422, 'Password should be at least 6 characters', { code: 'weak_password' });
@@ -225,6 +232,7 @@ authRouter.post(
 
     if (grant === 'password') {
       const { email, password } = req.body || {};
+      human(req);
       const user = await checkPassword(email, password);
       // Admin requires a sign-in code: the client calls /otp/send + /otp/signin.
       if (await pickChannel('signin', user)) throw new ApiError(400, 'OTP_REQUIRED', { code: 'otp_required' });

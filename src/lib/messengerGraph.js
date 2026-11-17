@@ -11,7 +11,7 @@ export class GraphError extends Error {
 async function call(cfg, path, { method = 'GET', token = null, query = {}, body = null } = {}) {
   const url = new URL(`${graphBase(cfg)}${path}`);
   for (const [k, v] of Object.entries(query)) if (v != null) url.searchParams.set(k, String(v));
-  let res, data;
+  let res, data, parsed = true;
   try {
     res = await http(url.href, {
       method,
@@ -19,9 +19,11 @@ async function call(cfg, path, { method = 'GET', token = null, query = {}, body 
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(15000),
     });
-    data = await res.json().catch(() => ({}));
+    data = await res.json().catch(() => { parsed = false; return {}; });
   } catch { throw new GraphError('NETWORK'); }
   if (!res.ok || data?.error) throw new GraphError(graphErrorCode(data?.error), res.status);
+  // A success whose body was cut or unreadable: Meta may have done it, so the outcome is unknown.
+  if (!parsed) throw new GraphError('NETWORK', res.status);
   return data;
 }
 
@@ -40,8 +42,10 @@ export function loginUrl(cfg, state) {
 export async function exchangeCode(cfg, code) {
   const short = await call(cfg, '/oauth/access_token', { query: { client_id: cfg.appId, client_secret: cfg.appSecret, redirect_uri: cfg.redirectUri, code } });
   if (!short.access_token) throw new GraphError('FAILED');
-  const long = await call(cfg, '/oauth/access_token', { query: { grant_type: 'fb_exchange_token', client_id: cfg.appId, client_secret: cfg.appSecret, fb_exchange_token: short.access_token } }).catch(() => short);
-  return long.access_token || short.access_token;
+  // No silent fallback: a short-lived user token would give Page tokens that stop working within hours.
+  const long = await call(cfg, '/oauth/access_token', { query: { grant_type: 'fb_exchange_token', client_id: cfg.appId, client_secret: cfg.appSecret, fb_exchange_token: short.access_token } });
+  if (!long.access_token) throw new GraphError('FAILED');
+  return long.access_token;
 }
 
 /** Pages the user administers, with their page tokens and linked Instagram professional account. */
@@ -74,7 +78,8 @@ export const unsubscribePage = (cfg, pageId, pageToken) =>
 /** Returns the Meta message id of the sent reply. */
 export async function sendMessage(cfg, pageId, pageToken, body) {
   const d = await call(cfg, `/${encodeURIComponent(pageId)}/messages`, { method: 'POST', token: pageToken, body });
-  if (!d.message_id) throw new GraphError('FAILED');
+  // Accepted without a message id: it may have been delivered, so it is "not confirmed", never retried as refused.
+  if (!d.message_id) throw new GraphError('NETWORK');
   return String(d.message_id);
 }
 
@@ -84,4 +89,13 @@ export async function customerProfile(cfg, channel, customerRef, pageToken) {
   const d = await call(cfg, `/${encodeURIComponent(customerRef)}`, { token: pageToken, query: { fields } });
   const name = channel === 'instagram' ? (d.name || (d.username ? `@${d.username}` : '')) : [d.first_name, d.last_name].filter(Boolean).join(' ');
   return { name: String(name || '').slice(0, 120) || null, picture: typeof d.profile_pic === 'string' && /^https:\/\//.test(d.profile_pic) ? d.profile_pic : null };
+}
+
+/** Recent conversations of a Page (Messenger) or its Instagram account, with their latest messages. */
+export async function recentConversations(cfg, pageId, pageToken, platform, { conversations = 25, messages = 20 } = {}) {
+  const d = await call(cfg, `/${encodeURIComponent(pageId)}/conversations`, {
+    token: pageToken,
+    query: { platform, limit: conversations, fields: `participants,updated_time,messages.limit(${messages}){id,message,from,created_time,sticker,attachments{image_data{url},video_data{url},file_url,mime_type}}` },
+  });
+  return Array.isArray(d.data) ? d.data : [];
 }

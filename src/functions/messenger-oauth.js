@@ -1,5 +1,5 @@
 // Facebook login return (redirect URI registered in the Meta app). Exchanges the code, keeps the
-// seller's Pages encrypted for 30 minutes and sends the seller back with a single-use session.
+// seller's Pages encrypted for 15 minutes and sends the seller back with a single-use session.
 import { messengerConfig, hashToken, randomToken, withParams } from '../lib/messenger.js';
 import { exchangeCode, listPages } from '../lib/messengerGraph.js';
 import { sealJson } from '../lib/messengerStore.js';
@@ -21,7 +21,7 @@ export default async function messengerOauth(req, res, ctx) {
     const pages = await listPages(cfg, userToken);
     const sealed = sealJson({ pages });
     const session = randomToken();
-    await ctx.q(`UPDATE public.store_messenger_oauth SET session_hash=$2, pages_ciphertext=$3, pages_iv=$4, pages_version=$5, expires_at=now() + interval '30 minutes' WHERE id=$1`,
+    await ctx.q(`UPDATE public.store_messenger_oauth SET session_hash=$2, pages_ciphertext=$3, pages_iv=$4, pages_version=$5, expires_at=now() + interval '15 minutes' WHERE id=$1`,
       [row.id, hashToken(session), sealed.ciphertext, sealed.iv, sealed.version]);
     return res.redirect(302, withParams(row.return_url, { messenger_session: session }));
   } catch (e) {

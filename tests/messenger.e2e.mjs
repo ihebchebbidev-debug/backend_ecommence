@@ -24,7 +24,11 @@ if (!process.env.DATABASE_URL) {
     if (path === '/oauth/access_token') return json({ access_token: url.searchParams.get('code') ? 'short-user-token' : 'long-user-token' });
     if (path === '/me/accounts') return json({ data: [{ id: 'P1', name: 'Bella Cosmetics', access_token: 'PAGE_TOKEN_SECRET', tasks: ['MANAGE', 'MESSAGING'], picture: { data: { url: 'https://cdn.example/p.png' } }, instagram_business_account: { id: 'IG1', username: 'bella.tn' } }] });
     if (path === '/P1/subscribed_apps') { graph.subscribed.push(init.method); return json({ success: true }); }
+    if (path === '/P1/conversations') return json({ data: graph.history?.[url.searchParams.get('platform')] || [] });
     if (path === '/P1/messages') {
+      if (graph.network) { graph.networkSends = (graph.networkSends || 0) + 1; throw new TypeError('fetch failed'); }
+      if (graph.badJson) { graph.badJson = false; graph.badJsonSends = (graph.badJsonSends || 0) + 1; return new Response('{"recipient_id":"u1","mess', { status: 200, headers: { 'content-type': 'application/json' } }); }
+      if (graph.reject) { graph.reject = false; return json({ error: { code: 100, message: 'Invalid parameter' } }, 400); }
       if (graph.expired) return json({ error: { code: 190, message: 'token PAGE_TOKEN_SECRET invalid' } }, 400);
       const sent = JSON.parse(init.body);
       graph.sends.push({ auth: init.headers?.Authorization, body: sent });
@@ -147,7 +151,7 @@ if (!process.env.DATABASE_URL) {
     assert.equal((await rpc('messenger_conversations', { p_store_id: storeId, p_channel: 'all', p_filter: 'unread', p_search: 'sarra', p_cursor: null }, owner.token)).body.items.length, 1);
     const thread = await rpc('messenger_messages', { p_store_id: storeId, p_conversation_id: conversationId, p_before: null }, owner.token);
     assert.equal(thread.body.messages.length, 1);
-    assert.deepEqual(thread.body.messages[0].ad_product, { product_id: null, name: 'Crème argan', image_url: 'https://cdn.example/ad.jpg' });
+    assert.deepEqual(thread.body.messages[0].ad_product, { product_id: null, name: 'Crème argan', image_url: 'https://cdn.example/ad.jpg', ad_id: 'AD1' });
     const notes = await rpc('list_store_notifications', { p_store_id: storeId }, owner.token);
     const alert = notes.body.items.find((n) => n.type === 'messenger_message');
     assert.ok(alert, 'seller alert recorded');
@@ -213,6 +217,152 @@ if (!process.env.DATABASE_URL) {
     assert.equal((await sql(`SELECT count(*)::int AS n FROM public.store_messenger_messages WHERE conversation_id=$1 AND text=$2`, [ig.id, 'Oui, livraison à Sfax en 48 h']))[0].n, 1);
   });
 
+  test('review 2026-11-17: no double send after a network cut, refused replies retry in place, alerts after reading, unsent messages, quick replies, older chats', async () => {
+    const thread = () => rpc('messenger_messages', { p_store_id: storeId, p_conversation_id: conversationId, p_before: null }, owner.token).then((r) => r.body.messages);
+    // Network cut: Facebook may have received it, so the same tap never sends again.
+    graph.network = true;
+    const cut = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Votre colis part demain', p_client_key: 'tap-net' }, owner.token);
+    assert.equal(cut.body.code, 'UNCONFIRMED');
+    const retried = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Votre colis part demain', p_client_key: 'tap-net' }, owner.token);
+    assert.equal(retried.status, 200); assert.equal(retried.body.status, 'failed'); assert.equal(retried.body.error, 'UNCONFIRMED'); assert.equal(retried.body.client_key, 'tap-net');
+    assert.equal(graph.networkSends, 1, 'the retry did not reach Facebook again');
+    graph.network = false;
+    // Its echo (our app id) later proves it arrived.
+    await hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'P1' }, recipient: { id: 'u1' }, timestamp: Date.now(), message: { mid: 'm_net_echo', is_echo: true, app_id: 1234567890, text: 'Votre colis part demain' } }] }] });
+    await until(async () => (await thread()).find((m) => m.client_key === 'tap-net')?.status === 'sent', 'echo confirms the reply');
+
+    // Facebook clearly refuses once: the bubble stays failed, the same tap retries in place.
+    graph.reject = true;
+    const refused = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Prix 49 DT', p_client_key: 'tap-rej' }, owner.token);
+    assert.equal(refused.body.code, 'FAILED');
+    assert.equal((await thread()).find((m) => m.client_key === 'tap-rej').status, 'failed');
+    const ok = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Prix 49 DT', p_client_key: 'tap-rej' }, owner.token);
+    assert.equal(ok.body.status, 'sent');
+    assert.equal((await thread()).filter((m) => m.client_key === 'tap-rej').length, 1, 'one bubble');
+
+    // Alerts: a burst alerts once; a new message after the seller read the chat alerts again.
+    const alerts = async () => (await sql(`SELECT count(*)::int AS n FROM public.commerce_notifications WHERE store_id=$1 AND type='messenger_message' AND source_id=$2`, [storeId, conversationId]))[0].n;
+    await rpc('messenger_mark_read', { p_store_id: storeId, p_conversation_id: conversationId }, owner.token);
+    const before = await alerts();
+    await hook(inbound('m_burst_1', 'Vous êtes là ?'));
+    await hook(inbound('m_burst_2', 'Allo ?'));
+    await until(async () => (await sql(`SELECT count(*)::int AS n FROM public.store_messenger_messages WHERE mid IN ('m_burst_1','m_burst_2')`))[0].n === 2, 'burst stored');
+    assert.equal(await alerts(), before + 1, 'one alert for the burst');
+    await rpc('messenger_mark_read', { p_store_id: storeId, p_conversation_id: conversationId }, owner.token);
+    await hook(inbound('m_after_read', 'Merci !'));
+    await until(async () => (await alerts()) === before + 2, 'alert after reading');
+
+    // The customer unsends a message: its content disappears.
+    await hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now(), message: { mid: 'm_after_read', is_deleted: true } }] }] });
+    await until(async () => { const m = (await thread()).find((x) => x.text === null && x.deleted); return m; }, 'unsent message hidden');
+    assert.ok(!(await thread()).some((m) => m.text === 'Merci !'));
+
+    // Quick replies are checked by the server (max 20, text up to 1000 characters).
+    const save = (value) => call('/rest/v1/store_settings?on_conflict=store_id,key', { method: 'POST', token: owner.token, headers: { prefer: 'resolution=merge-duplicates' }, body: { store_id: storeId, key: 'messenger_quick_replies', value: JSON.stringify(value) } });
+    assert.equal((await save(Array.from({ length: 21 }, (_, i) => ({ id: `q${i}`, label: 'x', text: 'y' })))).status, 400);
+    assert.equal((await save([{ id: 'q1', label: 'Long', text: 'z'.repeat(1001) }])).status, 400);
+    assert.ok((await save([{ id: 'q1', label: 'Prix', text: 'Le prix est 49 DT' }])).status < 300);
+
+    // Older chats imported on connect: no unread, no alert, reply window from the customer's last message, no duplicates.
+    const at = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+    graph.history = { messenger: [{ participants: { data: [{ id: 'u_old', name: 'Amine K.' }, { id: 'P1', name: 'Bella Cosmetics' }] }, messages: { data: [
+      { id: 'h2', message: 'Merci, à bientôt', from: { id: 'P1' }, created_time: at(2) },
+      { id: 'h1', message: 'Vous livrez à Sousse ?', from: { id: 'u_old' }, created_time: at(3) },
+    ] } }], instagram: [] };
+    const { importHistory } = await import('../src/lib/messengerStore.js');
+    const alertsBefore = (await sql(`SELECT count(*)::int AS n FROM public.commerce_notifications WHERE store_id=$1`, [storeId]))[0].n;
+    assert.deepEqual(await importHistory(storeId), { conversations: 1, messages: 2 });
+    assert.deepEqual(await importHistory(storeId), { conversations: 1, messages: 0 }, 'running again adds nothing');
+    const old = (await rpc('messenger_conversations', { p_store_id: storeId, p_channel: 'messenger', p_filter: 'all', p_search: 'Amine', p_cursor: null }, owner.token)).body.items[0];
+    assert.equal(old.customer_name, 'Amine K.'); assert.equal(old.unread_count, 0); assert.equal(old.last_direction, 'out'); assert.equal(old.last_message, 'Merci, à bientôt');
+    assert.ok(Math.abs(Date.parse(old.last_customer_message_at) - Date.parse(at(3))) < 2000);
+    assert.equal((await sql(`SELECT count(*)::int AS n FROM public.commerce_notifications WHERE store_id=$1`, [storeId]))[0].n, alertsBefore, 'imported chats never alert');
+    graph.history = null;
+  });
+
+  test('second review 2026-11-17: locations, stickers, stories, edits, reactions, out-of-order unsend, foreign echoes, unreadable answers, Page switch', async () => {
+    const thread = () => rpc('messenger_messages', { p_store_id: storeId, p_conversation_id: conversationId, p_before: null }, owner.token).then((r) => r.body.messages);
+    const byText = async (t) => (await thread()).find((m) => m.text === t);
+    // Location, sticker and an attachment the inbox cannot show: nothing is dropped.
+    await hook({ object: 'page', entry: [{ id: 'P1', messaging: [
+      { sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now(), message: { mid: 'm_loc', attachments: [{ type: 'location', title: 'Ma position', payload: { coordinates: { lat: 36.8065, long: 10.1815 } } }] } },
+      { sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now() + 1, message: { mid: 'm_sticker', sticker_id: 369239263222822, attachments: [{ type: 'image', payload: { url: 'https://cdn.example/like.png' } }] } },
+      { sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now() + 2, message: { mid: 'm_weird', attachments: [{ type: 'something_new', payload: {} }] } },
+    ] }] });
+    await until(async () => (await sql(`SELECT count(*)::int AS n FROM public.store_messenger_messages WHERE mid IN ('m_loc','m_sticker','m_weird')`))[0].n === 3, 'attachments stored');
+    const rows = Object.fromEntries((await thread()).filter((m) => m.attachments?.length).map((m) => [m.attachments[0]?.type, m]));
+    assert.deepEqual(rows.location.attachments[0], { type: 'location', lat: 36.8065, lng: 10.1815, title: 'Ma position' });
+    assert.deepEqual(rows.sticker.attachments[0], { type: 'sticker', url: 'https://cdn.example/like.png', sticker_id: '369239263222822' });
+    assert.deepEqual(rows.unsupported.attachments, [{ type: 'unsupported' }]);
+    // Instagram story reply keeps the story.
+    await hook({ object: 'instagram', entry: [{ id: 'IG1', messaging: [{ sender: { id: 'igu1' }, recipient: { id: 'IG1' }, timestamp: Date.now(), message: { mid: 'ig_story', text: 'Dispo en rouge ?', reply_to: { story: { url: 'https://cdn.example/story.mp4', id: 'S1' } } } }] }] });
+    const story = await until(async () => (await sql(`SELECT attachments FROM public.store_messenger_messages WHERE mid='ig_story'`))[0], 'story reply');
+    assert.deepEqual(story.attachments, [{ type: 'story_reply', url: 'https://cdn.example/story.mp4' }]);
+
+    // Edits: newest wins, an older edit arriving late is ignored; the list preview follows the edit.
+    await hook(inbound('m_edit', 'Je veux 2 pièces'));
+    await until(() => byText('Je veux 2 pièces'), 'message to edit');
+    const edit = (n, t) => hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now(), message_edit: { mid: 'm_edit', text: t, num_edit: n } }] }] });
+    await edit(2, 'Je veux 3 pièces');
+    await until(() => byText('Je veux 3 pièces'), 'edit applied');
+    await edit(1, 'Je veux 1 pièce');
+    await new Promise((r) => setTimeout(r, 300));
+    const edited = await byText('Je veux 3 pièces');
+    assert.ok(edited && edited.edited_at, 'the newest edit stays and is marked edited');
+    const conv = (await rpc('messenger_conversations', { p_store_id: storeId, p_channel: 'messenger', p_filter: 'all', p_search: 'Sarra', p_cursor: null }, owner.token)).body.items[0];
+    assert.equal(conv.last_message, 'Je veux 3 pièces');
+
+    // Reactions on a reply, then removed.
+    const sent = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Parfait, 3 pièces', p_client_key: 'tap-react' }, owner.token);
+    const react = (action) => hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now(), reaction: { mid: `m_out_${graph.sends.length}`, action, reaction: 'love', emoji: '❤️' } }] }] });
+    await react('react');
+    await until(async () => (await thread()).find((m) => m.id === sent.body.id)?.reaction === '❤️', 'reaction shown');
+    await react('unreact');
+    await until(async () => (await thread()).find((m) => m.id === sent.body.id)?.reaction === null, 'reaction removed');
+
+    // Unsent before the message itself arrived: the content never shows.
+    await hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'u1' }, recipient: { id: 'P1' }, timestamp: Date.now(), message: { mid: 'm_late', is_deleted: true } }] }] });
+    await until(async () => (await sql(`SELECT 1 FROM public.store_messenger_unsent WHERE mid='m_late'`)).length, 'unsent remembered');
+    await hook(inbound('m_late', 'Mon adresse : rue secrète'));
+    await until(async () => (await sql(`SELECT 1 FROM public.store_messenger_messages WHERE mid='m_late'`)).length, 'late copy processed');
+    assert.ok(!(await thread()).some((m) => m.text === 'Mon adresse : rue secrète'));
+    assert.equal((await sql(`SELECT text, deleted_at IS NOT NULL AS gone FROM public.store_messenger_messages WHERE mid='m_late'`))[0].gone, true);
+
+    // A message the seller typed in Meta Business Suite (another app) never confirms our unconfirmed reply.
+    graph.network = true;
+    await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Merci !', p_client_key: 'tap-foreign' }, owner.token);
+    graph.network = false;
+    await hook({ object: 'page', entry: [{ id: 'P1', messaging: [{ sender: { id: 'P1' }, recipient: { id: 'u1' }, timestamp: Date.now(), message: { mid: 'm_bs', is_echo: true, app_id: 263902037430900, text: 'Merci !' } }] }] });
+    await until(async () => (await sql(`SELECT 1 FROM public.store_messenger_messages WHERE mid='m_bs'`)).length, 'business suite message stored');
+    const foreign = (await thread()).find((m) => m.client_key === 'tap-foreign');
+    assert.equal(foreign.status, 'failed'); assert.equal(foreign.error, 'UNCONFIRMED');
+
+    // Facebook answers "OK" with an unreadable body: not confirmed, and the same tap never sends again.
+    graph.badJson = true;
+    const cut = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Livraison demain', p_client_key: 'tap-badjson' }, owner.token);
+    assert.equal(cut.body.code, 'UNCONFIRMED');
+    const again = await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Livraison demain', p_client_key: 'tap-badjson' }, owner.token);
+    assert.equal(again.body.error, 'UNCONFIRMED'); assert.equal(graph.badJsonSends, 1);
+
+    // A customer message processed while our reply was in flight stays the newest line of the chat list.
+    graph.beforeReply = async () => {
+      await hook(inbound('m_during_send', 'Et la couleur ?'));
+      await until(async () => (await sql(`SELECT 1 FROM public.store_messenger_messages WHERE mid='m_during_send'`)).length, 'inbound during send');
+    };
+    await rpc('messenger_send', { p_store_id: storeId, p_conversation_id: conversationId, p_text: 'Je vérifie', p_client_key: 'tap-race' }, owner.token);
+    graph.beforeReply = null;
+    const after = (await rpc('messenger_conversations', { p_store_id: storeId, p_channel: 'messenger', p_filter: 'all', p_search: 'Sarra', p_cursor: null }, owner.token)).body.items[0];
+    assert.equal(after.last_message, 'Et la couleur ?'); assert.equal(after.last_direction, 'in');
+
+    // Imported chats follow the Page now connected (a Page switch keeps them answerable).
+    await sql(`UPDATE public.store_messenger_conversations SET page_id='OLD_PAGE' WHERE store_id=$1 AND customer_ref='u_old'`, [storeId]);
+    graph.history = { messenger: [{ participants: { data: [{ id: 'u_old', name: 'Amine K.' }, { id: 'P1' }] }, messages: { data: [] } }], instagram: [] };
+    const { importHistory } = await import('../src/lib/messengerStore.js');
+    await importHistory(storeId);
+    graph.history = null;
+    assert.equal((await sql(`SELECT page_id FROM public.store_messenger_conversations WHERE store_id=$1 AND customer_ref='u_old'`, [storeId]))[0].page_id, 'P1');
+  });
+
   test('other shops cannot read or reply; an expired token asks to reconnect; disconnect stops new messages', async () => {
     assert.equal((await rpc('messenger_messages', { p_store_id: storeId, p_conversation_id: conversationId, p_before: null }, stranger.token)).status, 403);
     assert.equal((await rpc('messenger_messages', { p_store_id: otherStoreId, p_conversation_id: conversationId, p_before: null }, stranger.token)).status, 404);
@@ -221,7 +371,8 @@ if (!process.env.DATABASE_URL) {
     assert.equal(fail.body.code, 'TOKEN_EXPIRED');
     assert.ok(!JSON.stringify(fail.body).includes('PAGE_TOKEN_SECRET'));
     assert.equal((await rpc('messenger_status', { p_store_id: storeId }, owner.token)).body.connection.status, 'expired');
-    assert.equal((await sql(`SELECT count(*)::int AS n FROM public.store_messenger_messages WHERE client_key='tap-4'`))[0].n, 0, 'failed send leaves nothing behind');
+    const refused = await sql(`SELECT status, error FROM public.store_messenger_messages WHERE client_key='tap-4'`);
+    assert.deepEqual(refused, [{ status: 'failed', error: 'TOKEN_EXPIRED' }], 'a refused reply stays visible as failed with its reason');
     graph.expired = false;
     const quiet = await rpc('messenger_settings_save', { p_store_id: storeId, p_notify_new_message: false }, owner.token);
     assert.equal(quiet.body.connection.notify_new_message, false);

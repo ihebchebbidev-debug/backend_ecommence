@@ -91,6 +91,9 @@ export function checkConfig() {
   if (metaSet.length && metaSet.length < metaKeys.length) warnings.push(`Messenger & Instagram stays off until ${metaKeys.filter((k) => !process.env[k]).join(', ')} ${metaSet.length === 2 ? 'is' : 'are'} set`);
   if (metaSet.length === metaKeys.length && !/^https:\/\//.test(process.env.PUBLIC_FUNCTIONS_BASE_URL || process.env.PUBLIC_URL || '')) warnings.push('Messenger & Instagram needs PUBLIC_URL (https) so Facebook can call back');
   if (process.env.CLERK_SECRET_KEY && !/^sk_(live|test)_/.test(process.env.CLERK_SECRET_KEY)) warnings.push('CLERK_SECRET_KEY does not look like a Clerk secret key (sk_live_… / sk_test_…) — Continue with Google stays off');
+  const turnstile = ['TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY'].filter((k) => process.env[k]);
+  if (turnstile.length === 1) warnings.push('The "not a robot" check stays off until both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY are set');
+  if (turnstile.length === 2) warnings.push('"Not a robot" check is ON: website sign-in/sign-up are protected; phone app password sign-in is refused until the phone app carries the check');
   if (config.devOtpAllowed) warnings.push('DEV_OTP_ALLOWED=true — OTP codes are returned to super admins');
 
   return { fatal, warnings };
