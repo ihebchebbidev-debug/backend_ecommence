@@ -88,3 +88,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS store_experiments_active_form_uidx
 
 -- Orders keep the visitor whose signed assignment priced them, so results can be filtered by source/device.
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS experiment_visitor_id text;
+
+-- Styled product description (ordered text/photo/video blocks, same format as sales pages) and
+-- per-value option details { "<value>": { price, compare_at_price, image_url } }; both testable by variants.
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS content_blocks jsonb;
+ALTER TABLE IF EXISTS public.product_options ADD COLUMN IF NOT EXISTS value_details jsonb DEFAULT '{}'::jsonb NOT NULL;
+
+-- Every test an order took part in (a product test plus a page or order-form test, or several tested
+-- products in one basket). orders.experiment_* keeps the pricing test for older readers.
+CREATE TABLE IF NOT EXISTS public.order_experiments (
+  "order_id"      uuid NOT NULL REFERENCES public.orders(id) ON DELETE CASCADE,
+  "experiment_id" uuid NOT NULL REFERENCES public.store_experiments(id) ON DELETE CASCADE,
+  "variant_key"   text NOT NULL,
+  "visitor_id"    text,
+  "created_at"    timestamptz DEFAULT now() NOT NULL,
+  CONSTRAINT order_experiments_pkey PRIMARY KEY ("order_id", "experiment_id")
+);
+CREATE INDEX IF NOT EXISTS order_experiments_experiment_idx ON public.order_experiments (experiment_id, variant_key);
+INSERT INTO public.order_experiments (order_id, experiment_id, variant_key, visitor_id)
+  SELECT o.id, o.experiment_id, o.experiment_variant, o.experiment_visitor_id FROM public.orders o
+    JOIN public.store_experiments e ON e.id = o.experiment_id
+   WHERE o.experiment_variant IS NOT NULL
+  ON CONFLICT DO NOTHING;
+
+-- Last time the split changed while visitors were being split: the split check only uses visitors seen after it.
+ALTER TABLE public.store_experiments ADD COLUMN IF NOT EXISTS split_changed_at timestamptz;

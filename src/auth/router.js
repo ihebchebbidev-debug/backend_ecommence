@@ -10,6 +10,7 @@ import { signAccessToken } from '../lib/jwt.js';
 import { asyncHandler, ApiError, badRequest, unauthorized } from '../lib/errors.js';
 import { sendMail, recoveryEmail, confirmationEmail } from '../lib/mailer.js';
 import { otpRequirements, issueOtp, verifyOtp, pickChannel, normalizePhone, mask, assertPurpose } from './otp.js';
+import { registerGoogleAuth } from './google.js';
 
 export const authRouter = express.Router();
 
@@ -74,11 +75,43 @@ async function checkPassword(email, password) {
   ]);
   const ok = user?.encrypted_password && (await bcrypt.compare(String(password || ''), user.encrypted_password));
   if (!ok) throw new ApiError(400, 'Invalid login credentials', { code: 'invalid_credentials' });
+  await assertUsable(user);
+  return user;
+}
+
+/** Banned or deleted accounts cannot open a session, whatever the sign-in method. */
+async function assertUsable(user) {
   if (user.banned_until && new Date(user.banned_until) > new Date())
     throw new ApiError(403, 'User is banned', { code: 'user_banned' });
   const profile = await one('SELECT status, deleted_at FROM public.profiles WHERE id = $1', [user.id]);
   if (profile?.deleted_at || profile?.status === 'deleted')
     throw new ApiError(403, 'Compte supprimé', { code: 'user_deleted' });
+}
+
+/** Creates the login and its profile (password sign-up and Google sign-up share this). */
+async function createAccount({ email, password, data, phone, verifiedPhone, provider = 'email' }) {
+  const hash = password ? await bcrypt.hash(String(password), 10) : null;
+  const user = await one(
+    `INSERT INTO auth.users (email, phone, encrypted_password, raw_user_meta_data, raw_app_meta_data, email_confirmed_at, confirmation_token, confirmation_sent_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, now(), $6, now()) RETURNING *`,
+    [String(email).toLowerCase(), phone || null, hash, JSON.stringify(data || {}), JSON.stringify({ provider, providers: [provider] }), crypto.randomBytes(16).toString('hex')],
+  );
+  // Mirror the live `handle_new_user` trigger: create the profile row.
+  // Sign-up sends first_name/last_name (not full_name); join them so the
+  // profile name is never empty when the user gave one.
+  const fullName =
+    data.full_name ||
+    [data.first_name, data.last_name].filter((v) => typeof v === 'string' && v.trim()).join(' ').trim() ||
+    null;
+  await q(
+    `INSERT INTO public.profiles (id, email, full_name, country, status)
+     VALUES ($1, $2, $3, $4, 'active') ON CONFLICT (id) DO NOTHING`,
+    [user.id, user.email, fullName, data.country || null],
+  );
+  if (verifiedPhone) {
+    await q('UPDATE auth.users SET phone = $1, phone_confirmed_at = now() WHERE id = $2', [verifiedPhone, user.id]);
+    await q('UPDATE public.profiles SET phone_verified = true, phone_verified_at = now() WHERE id = $1', [user.id]).catch(() => {});
+  }
   return user;
 }
 
@@ -144,6 +177,9 @@ authRouter.post(
   }),
 );
 
+// ── /auth/v1/google/* (Continue with Google through Clerk) ──────────
+registerGoogleAuth(authRouter, { newSession, assertUsable, createAccount });
+
 // ── POST /auth/v1/signup ─────────────────────────────────────────────
 authRouter.post(
   '/signup',
@@ -171,29 +207,7 @@ authRouter.post(
       await verifyOtp({ purpose: 'signup', channel: 'sms', target: verifiedPhone, code: phoneOtp });
     }
 
-    const hash = await bcrypt.hash(String(password), 10);
-    const user = await one(
-      `INSERT INTO auth.users (email, phone, encrypted_password, raw_user_meta_data, email_confirmed_at, confirmation_token, confirmation_sent_at)
-       VALUES ($1, $2, $3, $4::jsonb, now(), $5, now()) RETURNING *`,
-      [String(email).toLowerCase(), phone || null, hash, JSON.stringify(data || {}), crypto.randomBytes(16).toString('hex')],
-    );
-
-    // Mirror the live `handle_new_user` trigger: create the profile row.
-    // Sign-up sends first_name/last_name (not full_name); join them so the
-    // profile name is never empty when the user gave one.
-    const fullName =
-      data.full_name ||
-      [data.first_name, data.last_name].filter((v) => typeof v === 'string' && v.trim()).join(' ').trim() ||
-      null;
-    await q(
-      `INSERT INTO public.profiles (id, email, full_name, country, status)
-       VALUES ($1, $2, $3, $4, 'active') ON CONFLICT (id) DO NOTHING`,
-      [user.id, user.email, fullName, data.country || null],
-    );
-    if (verifiedPhone) {
-      await q('UPDATE auth.users SET phone = $1, phone_confirmed_at = now() WHERE id = $2', [verifiedPhone, user.id]);
-      await q('UPDATE public.profiles SET phone_verified = true, phone_verified_at = now() WHERE id = $1', [user.id]).catch(() => {});
-    }
+    const user = await createAccount({ email, password, data: data || {}, phone, verifiedPhone });
 
     // GoTrue with autoconfirm returns the token response FLAT (access_token,
     // refresh_token, user, …). supabase-js only recognises a session when

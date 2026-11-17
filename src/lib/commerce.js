@@ -1,3 +1,4 @@
+import { optionUnitPrice } from './productOptions.js';
 import { createHash } from 'node:crypto';
 import { badRequest, forbidden, ApiError } from './errors.js';
 import { applyOffers } from './offers.js';
@@ -80,7 +81,8 @@ export async function rateLimit(ctx, scope, storeId, max = 20) {
       window_start = date_trunc('minute',now()) RETURNING attempts`, [identity]);
   if (row.attempts > max) throw new ApiError(429, 'Too many attempts. Retry in 60 seconds.', { code: 'RATE_LIMITED', hint: '60' });
 }
-export async function priceCheckout(db, storeId, items, currency, code = '', lock = false) {
+/** `opts.sellerOrder`: a seller-made order may leave an option-priced line without a choice (base price). */
+export async function priceCheckout(db, storeId, items, currency, code = '', lock = false, opts = {}) {
   await publicStore(db, storeId, currency);
   if (!Array.isArray(items) || !items.length || items.length > 100) throw badRequest('Invalid checkout items');
   const rows = [];
@@ -98,10 +100,23 @@ export async function priceCheckout(db, storeId, items, currency, code = '', loc
     const count = bundle ? boundedInt(item.bundle_count, 1, 1000) : boundedInt(item.quantity, 1, 1000);
     const qty = bundle ? boundedInt(bundle.quantity, 1, 1000) * count : count;
     // A/B variant prices apply only after the signed token is re-checked; a bundle keeps its own price unless the variant changed it.
-    const experiment = await variantForToken(db, storeId, product.id, typeof item.ab_token === 'string' ? item.ab_token : null);
+    // A line may carry several tokens (its product test plus a page or order-form test): all are attributed, only a product test prices.
+    const tokens = [...new Set([item.ab_token, ...(Array.isArray(item.ab_tokens) ? item.ab_tokens : [])].filter((t) => typeof t === 'string' && t && t.length <= 600))].slice(0, 4);
+    const experiments = [];
+    for (const t of tokens) {
+      const x = await variantForToken(db, storeId, product.id, t);
+      if (x && !experiments.some((y) => y.experimentId === x.experimentId)) experiments.push(x);
+    }
+    const experiment = experiments.find((x) => x.targetType === 'product') ?? experiments[0] ?? null;
     const ov = experiment?.overrides ?? {};
     const bundleOv = bundle ? ov.bundles?.[bundle.id] : null;
-    const unitMinor = money(bundle ? (bundleOv?.price != null ? String(bundleOv.price) : bundle.price) : (ov.price != null ? String(ov.price) : product.price),currency);
+    // Single lines follow the chosen option's own price (an A/B variant may change it); bundles keep their pack price.
+    let singlePrice = ov.price != null ? String(ov.price) : product.price;
+    if (!bundle) {
+      const options = await db.q(`SELECT id, values, value_details FROM public.product_options WHERE product_id=$1 ORDER BY sort_order, id`, [product.id]);
+      singlePrice = optionUnitPrice(options, item.option_values, singlePrice, ov.option_prices ?? null, { required: !opts.sellerOrder, productId: product.id });
+    }
+    const unitMinor = money(bundle ? (bundleOv?.price != null ? String(bundleOv.price) : bundle.price) : singlePrice,currency);
     const lineMinor = unitMinor * count;
     if (bundleOv?.name || bundleOv?.label) bundle = { ...bundle, name: bundleOv.name || bundle.name, label: bundleOv.label || bundle.label };
     const deliveryMinor = money(bundle?.delivery_fee ?? (ov.delivery_fee != null ? String(ov.delivery_fee) : product.delivery_fee),currency);
@@ -109,7 +124,7 @@ export async function priceCheckout(db, storeId, items, currency, code = '', loc
     const required = (stock.get(product.id)?.required ?? 0) + qty;
     stock.set(product.id,{product,required});
     if (product.stock != null && product.stock < required) throw badRequest('Insufficient stock',{code:'OUT_OF_STOCK'});
-    rows.push({item,product,bundle,experiment,qty,count,unitPrice:major(bundle ? unitMinor / bundle.quantity : unitMinor,currency),bundlePrice:bundle ? major(unitMinor,currency) : null,lineMinor,deliveryMinor});
+    rows.push({item,product,bundle,experiment,experiments,qty,count,unitPrice:major(bundle ? unitMinor / bundle.quantity : unitMinor,currency),bundlePrice:bundle ? major(unitMinor,currency) : null,lineMinor,deliveryMinor});
   }
   const subtotal = rows.reduce((s,r)=>s+r.lineMinor,0);
   // Shop offers (volume, gift boxes, buy X get Y, upsells) come before any coupon.

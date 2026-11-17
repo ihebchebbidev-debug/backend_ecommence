@@ -3,6 +3,8 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { badRequest } from './errors.js';
 import { isBot } from './visitInfo.js';
+import { validateLandingContent } from './salesLanding.js';
+import { cleanOptionPrices } from './productOptions.js';
 
 export const VARIANT_KEYS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
 export const MAX_VARIANTS = VARIANT_KEYS.length;
@@ -43,6 +45,12 @@ const urls = (v) => {
   return out.some((u) => u === undefined) ? undefined : out.filter(Boolean);
 };
 const bool = (v) => (typeof v === 'boolean' ? v : undefined);
+/** Styled description blocks, same safe format as sales pages ([] = none). */
+const blocks = (v) => {
+  if (v == null) return [];
+  try { validateLandingContent({ blocks: v }); } catch { return undefined; }
+  return v;
+};
 const oneOf = (list) => (v) => (v === '' || v == null ? '' : list.includes(v) ? v : undefined);
 export const CHECKOUT_POSITIONS = ['top', 'middle', 'bottom'];
 /** Product columns a variant may change (validated, diffed, merged and written on apply). */
@@ -57,16 +65,19 @@ export const FIELDS = {
   description: { clean: str(20000), message: 'Description trop longue' },
   landing_only: { clean: bool, message: 'Mode page de vente invalide' },
   checkout_position: { clean: oneOf(CHECKOUT_POSITIONS), message: 'Position du formulaire invalide' },
+  content_blocks: { clean: blocks, message: 'Description mise en forme invalide' },
 };
 export const FIELD_KEYS = Object.keys(FIELDS);
 /** Variant-only extras that are not product columns. */
-export const EXTRA_KEYS = ['bundles', 'reviews'];
+export const EXTRA_KEYS = ['bundles', 'reviews', 'option_prices'];
 const NUMERIC = ['price', 'compare_at_price', 'delivery_fee'];
 const BUNDLE_FIELDS = {
   price: num(0, true), price_before_discount: num(0, false), name: str(120), label: str(120),
 };
+/** JSON with sorted object keys: the database reorders jsonb keys, so plain JSON.stringify would see false changes. */
+export const stableJson = (v) => JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
 const same = (a, b) => {
-  if (Array.isArray(a) || Array.isArray(b) || typeof a === 'boolean' || typeof b === 'boolean') return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  if (Array.isArray(a) || Array.isArray(b) || typeof a === 'boolean' || typeof b === 'boolean') return stableJson(a ?? null) === stableJson(b ?? null);
   return (typeof a === 'number' || typeof b === 'number') ? Number(a ?? 0) === Number(b ?? 0) : String(a ?? '') === String(b ?? '');
 };
 
@@ -76,7 +87,7 @@ export function productValues(product) {
   for (const k of FIELD_KEYS) {
     const v = product?.[k];
     if (NUMERIC.includes(k)) out[k] = Number(v ?? 0);
-    else if (k === 'gallery') out[k] = Array.isArray(v) ? v : [];
+    else if (k === 'gallery' || k === 'content_blocks') out[k] = Array.isArray(v) ? v : [];
     else if (k === 'landing_only') out[k] = v === true;
     else out[k] = v ?? '';
   }
@@ -129,6 +140,7 @@ export function diffOverrides(product, values) {
   for (const [k, raw] of Object.entries(values)) {
     if (k === 'bundles') { const b = cleanBundles(product, raw); if (b) overrides.bundles = b; continue; }
     if (k === 'reviews') { const r = cleanReviews(raw); if (r) overrides.reviews = r; continue; }
+    if (k === 'option_prices') { const o = cleanOptionPrices(product, raw); if (o) overrides.option_prices = o; continue; }
     const f = FIELDS[k];
     if (!f) throw badRequest(`Champ non testable : ${k}`, { code: 'AB_FIELD' });
     const v = f.clean(raw);
@@ -168,7 +180,7 @@ export function productUpdatesFor(product, overrides) {
     columns[k] = overrides[k] === '' && k === 'checkout_position' ? null : overrides[k];
     if (LOCALIZED.includes(k)) for (const l of ['fr', 'ar']) if (product?.[`${k}_${l}`]) columns[`${k}_${l}`] = overrides[k];
   }
-  return { columns, bundles: overrides?.bundles || {}, reviews: overrides?.reviews || [] };
+  return { columns, bundles: overrides?.bundles || {}, reviews: overrides?.reviews || [], options: overrides?.option_prices || {} };
 }
 
 // ── Variants and traffic ────────────────────────────────────────────────────
@@ -312,6 +324,8 @@ function gammaQ(a, x) {
 export function srmPValue(observed, pcts) {
   const n = observed.reduce((s, v) => s + v, 0);
   if (n === 0 || observed.length < 2) return 1;
+  // A variant planned to get no visitors that still gets some is always a broken split.
+  if (observed.some((o, i) => o > 0 && !(pcts[i] > 0))) return 0;
   const chi = observed.reduce((s, o, i) => { const e = n * pcts[i] / 100; return e > 0 ? s + (o - e) ** 2 / e : s; }, 0);
   return gammaQ((observed.length - 1) / 2, chi / 2);
 }
@@ -320,12 +334,15 @@ export function srmPValue(observed, pcts) {
  * Verdict shown to the seller. Before the minimum days/visitors/orders: "collecting".
  * Then "winner" when one variant has ≥ winProb chance of being the best, otherwise "no_clear_winner".
  */
-export function verdict({ days, variants, probabilities, srmP }, rules = VERDICT_RULES) {
+export function verdict({ days, variants, probabilities, srmP, metric = 'orders' }, rules = VERDICT_RULES) {
   const minVisitors = Math.min(...variants.map((v) => v.visitors));
   const orders = variants.reduce((s, v) => s + v.orders, 0);
   const progress = { days, minDays: rules.minDays, minVisitors, needVisitors: rules.minVisitors, orders, needOrders: rules.minOrders };
+  // Money metrics only exist once orders are delivered: before that every variant earns 0 and no winner can be named.
+  const money = MONEY_METRICS.includes(metric);
+  if (money) Object.assign(progress, { delivered: variants.reduce((s, v) => s + (v.delivered || 0), 0), needDelivered: rules.minOrders });
   if (srmP < 0.001) return { state: 'srm', progress };
-  if (days < rules.minDays || minVisitors < rules.minVisitors || orders < rules.minOrders) return { state: 'collecting', progress };
+  if (days < rules.minDays || minVisitors < rules.minVisitors || orders < rules.minOrders || (money && progress.delivered < rules.minOrders)) return { state: 'collecting', progress };
   const leader = Object.entries(probabilities).sort((a, b) => b[1].probBest - a[1].probBest)[0];
   if (leader && leader[1].probBest >= rules.winProb) return { state: 'winner', key: leader[0], prob: leader[1].probBest, progress };
   return { state: 'no_clear_winner', key: leader?.[0] ?? null, prob: leader?.[1].probBest ?? null, progress };
@@ -336,7 +353,7 @@ const rate = (n, d) => (d > 0 ? n / d : null);
  * Turn per-variant counters into the results object (rates, verdict, split check).
  * counts[key] may carry money values per buying visitor (`delivered_values`, `profit_values`) and funnel counts.
  */
-export function buildResults({ experiment, variants, counts, daily = [], days, now = Date.now(), compareMoney = null, draws = 20_000 }) {
+export function buildResults({ experiment, variants, counts, daily = [], days, now = Date.now(), compareMoney = null, draws = 20_000, srmVisitors = null }) {
   const control = variants.find((v) => v.is_control)?.key ?? 'A';
   const rows = variants.map((v) => {
     const c = counts[v.key] || {};
@@ -345,7 +362,7 @@ export function buildResults({ experiment, variants, counts, daily = [], days, n
     const anomaly = ordering > visitors;
     return {
       key: v.key, name: v.name, is_control: v.is_control, traffic_pct: v.traffic_pct, change_keys: v.change_keys || [],
-      visitors, orders, ordering_visitors: ordering, conversion_anomaly: anomaly,
+      visitors, orders, ordering_visitors: ordering, confirmed_buyers: c.confirmed_buyers ?? Math.min(ordering, c.confirmed || 0), conversion_anomaly: anomaly,
       conversion_rate: anomaly ? null : rate(ordering, visitors),
       confirmed, rejected: c.rejected || 0, awaiting: Math.max(0, orders - confirmed - (c.rejected || 0)),
       confirmation_rate: rate(confirmed, orders),
@@ -363,10 +380,11 @@ export function buildResults({ experiment, variants, counts, daily = [], days, n
   if (MONEY_METRICS.includes(metric) && compareMoney) {
     probabilities = compareMoney(rows.map((r) => ({ key: r.key, visitors: r.visitors, values: r._money[metric] })), control, { seed, draws: Math.min(draws, 4000) });
   } else {
-    const arms = rows.map((r) => ({ key: r.key, trials: r.visitors, successes: Math.min(r.visitors, metric === 'confirmed' ? r.confirmed : r.ordering_visitors) }));
+    const arms = rows.map((r) => ({ key: r.key, trials: r.visitors, successes: Math.min(r.visitors, metric === 'confirmed' ? r.confirmed_buyers : r.ordering_visitors) }));
     probabilities = compareRates(arms, control, { seed, draws });
   }
-  const srmP = srmPValue(rows.map((r) => r.visitors), rows.map((r) => r.traffic_pct));
+  // Repeat buyers count once: the "confirmed" metric compares visitors with a confirmed order, not order counts.
+  const srmP = srmPValue(rows.map((r) => (srmVisitors ? srmVisitors[r.key] || 0 : r.visitors)), rows.map((r) => r.traffic_pct));
   const totals = rows.reduce((t, r) => ({
     visitors: t.visitors + r.visitors, orders: t.orders + r.orders, confirmed: t.confirmed + r.confirmed,
     delivered: t.delivered + r.delivered, returned: t.returned + r.returned,
@@ -379,7 +397,7 @@ export function buildResults({ experiment, variants, counts, daily = [], days, n
     totals: { ...totals, profit: Math.round(totals.profit * 1000) / 1000, confirmation_rate: rate(totals.confirmed, totals.orders), delivery_rate: rate(totals.delivered, totals.delivered + totals.returned) },
     variants: clean,
     srm_p: srmP, srm_warning: srmP < 0.001,
-    verdict: verdict({ days, variants: rows, probabilities, srmP }),
+    verdict: verdict({ days, variants: rows, probabilities, srmP, metric }),
     daily,
   };
 }

@@ -8,7 +8,7 @@ import { config } from '../config.js';
 import { isBot, parseUserAgent } from '../lib/visitInfo.js';
 import {
   METRICS, STATUSES, normalizeVariants, assertTrafficTotal, assertStartable, diffOverrides, productValues, productUpdatesFor,
-  applyOverrides, bucketOf, pickVariant, signAssignment, verifyAssignment, signPreview, verifyPreview, validVisitor, compareRates, verdict,
+  applyOverrides, stableJson, bucketOf, pickVariant, signAssignment, verifyAssignment, signPreview, verifyPreview, validVisitor,
 } from '../lib/experiments.js';
 import { TARGETS, diffTarget, loadTarget, targetValues, writeTarget, normalizeFieldRules } from '../lib/experimentTargets.js';
 import { computeResults, filterOptions } from '../lib/experimentResults.js';
@@ -16,7 +16,7 @@ import { resultsCsv } from '../lib/experimentStats.js';
 
 const MANAGE = 'canManageProducts';
 const STATS = 'canViewAnalytics';
-const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const same = (a, b) => stableJson(a ?? null) === stableJson(b ?? null);
 const loose = (a, b) => (typeof a === 'number' || typeof b === 'number' ? Number(a ?? 0) === Number(b ?? 0) : same(a ?? '', b ?? ''));
 
 async function access(ctx, storeId, keys) {
@@ -36,11 +36,12 @@ export async function loadExperiment(db, storeId, experimentId, lock = false) {
 }
 async function loadProduct(db, storeId, productId, lock = false) {
   const p = await db.one(`SELECT id, store_id, name, name_fr, name_ar, price::float8 AS price, compare_at_price::float8 AS compare_at_price, delivery_fee::float8 AS delivery_fee,
-      image_url, gallery, landing_only, checkout_position, description, description_fr, description_ar, short_description, short_description_fr, short_description_ar, status
+      image_url, gallery, landing_only, checkout_position, content_blocks, description, description_fr, description_ar, short_description, short_description_fr, short_description_ar, status
      FROM public.products WHERE id=$1 AND store_id=$2 AND coalesce(status,'active') <> 'deleted'${lock ? ' FOR UPDATE' : ''}`, [id(productId), storeId]);
   if (!p) throw badRequest("Ce produit n'existe plus", { code: 'AB_PRODUCT' });
   p.bundles = await db.q(`SELECT id, name, label, price::float8 AS price, coalesce(price_before_discount,0)::float8 AS price_before_discount, quantity
     FROM public.product_bundles WHERE product_id=$1 ORDER BY sort_order, id`, [p.id]);
+  p.options = await db.q('SELECT id, name, values, value_details FROM public.product_options WHERE product_id=$1 ORDER BY sort_order, id', [p.id]);
   return p;
 }
 /** The product, sales page or form an experiment changes. */
@@ -96,7 +97,7 @@ async function writeVariants(t, experimentId, variants) {
 }
 
 // ── Applying / reverting a winner ────────────────────────────────────────────
-const JSON_COLS = ['gallery'];
+const JSON_COLS = ['gallery', 'content_blocks'];
 async function setProduct(t, productId, columns) {
   const sets = [], params = [productId];
   for (const [col, v] of Object.entries(columns)) { params.push(JSON_COLS.includes(col) ? JSON.stringify(v ?? null) : v); sets.push(`${col}=$${params.length}${JSON_COLS.includes(col) ? '::jsonb' : ''}`); }
@@ -125,10 +126,23 @@ async function applyWinner(t, storeId, e, winner, subject) {
       [subject.id, r.customer_name || null, r.rating, r.comment, i]);
     reviews.push(row.id);
   }
-  return { columns, bundles, reviews };
+  // Option prices: written into the option's value details; the old price (or none) is kept for undo.
+  const options = {};
+  for (const [optId, prices] of Object.entries(up.options || {})) {
+    const opt = (subject.options || []).find((o) => String(o.id) === optId);
+    if (!opt) continue;
+    const details = { ...(opt.value_details || {}) };
+    options[optId] = {};
+    for (const [value, price] of Object.entries(prices)) {
+      options[optId][value] = { old: details[value]?.price ?? null, new: price };
+      details[value] = { ...(details[value] || {}), price };
+    }
+    await t.q('UPDATE public.product_options SET value_details=$3::jsonb, updated_at=now() WHERE id=$1 AND product_id=$2', [optId, subject.id, JSON.stringify(details)]);
+  }
+  return { columns, bundles, reviews, options };
 }
 /** Legacy completed experiments stored a flat { column: { old, new } } record. */
-const undoRecord = (a) => (!a ? null : a.columns || a.target || a.bundles || a.reviews ? a : { columns: a });
+const undoRecord = (a) => (!a ? null : a.columns || a.target || a.bundles || a.reviews || a.options ? a : { columns: a });
 /**
  * Puts back the original only where the live value still equals what the winner wrote;
  * fields edited by hand since are kept. dry=true only reports.
@@ -155,6 +169,21 @@ async function revertWinner(t, storeId, e, subject, dry = false) {
     }
     if (!dry && sets.length) await t.q(`UPDATE public.product_bundles SET ${sets.join(', ')}, updated_at=now() WHERE id=$1 AND product_id=$2`, params);
   }
+  for (const [optId, values] of Object.entries(rec.options || {})) {
+    const opt = (subject.options || []).find((o) => String(o.id) === optId);
+    if (!opt) continue;
+    const details = { ...(opt.value_details || {}) };
+    let touched = false;
+    for (const [value, { old, new: nv }] of Object.entries(values)) {
+      if (Number(details[value]?.price) === Number(nv)) {
+        const { price: _drop, ...rest } = details[value];
+        details[value] = old == null ? rest : { ...rest, price: old };
+        if (!Object.keys(details[value]).length) delete details[value];
+        touched = true; reverted.push('option_prices');
+      } else kept.push('option_prices');
+    }
+    if (!dry && touched) await t.q('UPDATE public.product_options SET value_details=$3::jsonb, updated_at=now() WHERE id=$1 AND product_id=$2', [optId, subject.id, JSON.stringify(details)]);
+  }
   if ((rec.reviews || []).length) {
     reverted.push('reviews');
     if (!dry) await t.q('DELETE FROM public.product_reviews WHERE product_id=$1 AND id = ANY($2::uuid[])', [subject.id, rec.reviews]);
@@ -162,10 +191,32 @@ async function revertWinner(t, storeId, e, subject, dry = false) {
   return { reverted: [...new Set(reverted)], kept: [...new Set(kept)] };
 }
 async function backupProduct(t, productId) {
-  return (await t.one(`INSERT INTO public.products
+  const id = (await t.one(`INSERT INTO public.products
       SELECT (jsonb_populate_record(NULL::public.products, to_jsonb(p) || jsonb_build_object('id', gen_random_uuid(), 'name', left(p.name || ' (original)', 200),
         'status', 'draft', 'stock', 0, 'created_at', now(), 'updated_at', now()))).*
       FROM public.products p WHERE p.id=$1 RETURNING id`, [productId])).id;
+  // The copy keeps the original bundles and option prices too, since a winner may change them.
+  for (const table of ['product_bundles', 'product_options']) {
+    await t.q(`INSERT INTO public.${table}
+        SELECT (jsonb_populate_record(NULL::public.${table}, to_jsonb(x) || jsonb_build_object('id', gen_random_uuid(), 'product_id', $2::uuid))).*
+        FROM public.${table} x WHERE x.product_id=$1`, [productId, id]);
+  }
+  return id;
+}
+/** Winner overrides without the fields the seller edited by hand since the previous winner (reported as kept). */
+function withoutKept(overrides, kept) {
+  const out = { ...(overrides || {}) };
+  for (const k of Object.keys(out)) {
+    if (kept.includes(k) || kept.includes(`${k}_fr`) || (k === 'bundles' && kept.some((x) => x.startsWith('bundles.')))) delete out[k];
+  }
+  return out;
+}
+/** Another running or paused test on the same product / page / form: its original must not move under it. */
+async function assertSubjectFree(t, storeId, e) {
+  const other = await t.one(`SELECT id FROM public.store_experiments WHERE store_id=$1 AND id<>$2 AND status IN ('running','paused') AND target_type=$3
+      AND (($3='product' AND product_id=$4) OR ($3='sales_page' AND sales_page_id=$5) OR $3='checkout_form') LIMIT 1`,
+    [storeId, e.id, e.target_type || 'product', e.product_id, e.sales_page_id]);
+  if (other) throw conflict('Une autre expérience est en cours sur ce sujet : terminez-la avant de changer ce gagnant', { code: 'AB_ACTIVE_EXISTS' });
 }
 const applyFailed = (err) => {
   if (err?.status) throw err;
@@ -218,23 +269,13 @@ async function previewFor(ctx, storeId, token, where, params) {
   return v ? { ...ORIGINAL, experiment_id: p.experimentId, variant_key: v.key, overrides: v.is_control ? {} : v.overrides, preview: true } : null;
 }
 
-/** Cheap verdict for the list's "probable winner" column. */
+/** Verdict for the list's "probable winner" column: the same computation as the results page (fewer draws). */
 async function leaderFor(db, storeId, e) {
-  const rows = await db.q(`SELECT v.key, v.is_control, v.traffic_pct,
-      (SELECT count(*)::int FROM public.store_experiment_exposures x WHERE x.experiment_id=v.experiment_id AND x.variant_key=v.key) AS visitors,
-      (SELECT count(*)::int FROM public.orders o WHERE o.store_id=$2 AND o.experiment_id=v.experiment_id AND o.experiment_variant=v.key AND o.deleted_at IS NULL AND coalesce(o.status,'') <> 'abandoned') AS orders,
-      (SELECT count(*)::int FROM public.orders o WHERE o.store_id=$2 AND o.experiment_id=v.experiment_id AND o.experiment_variant=v.key AND o.deleted_at IS NULL AND coalesce(o.status,'') <> 'abandoned'
-         AND (o.confirmed_at IS NOT NULL OR o.status IN ('confirmed','shipped','transit','in_transit','delivered','returned'))) AS confirmed
-    FROM public.store_experiment_variants v WHERE v.experiment_id=$1 ORDER BY v.key`, [e.id, storeId]);
-  if (rows.length < 2) return null;
-  const control = rows.find((r) => r.is_control)?.key ?? 'A';
-  const useConfirmed = e.primary_metric === 'confirmed';
-  const probs = compareRates(rows.map((r) => ({ key: r.key, trials: r.visitors, successes: Math.min(r.visitors, useConfirmed ? r.confirmed : r.orders) })), control, { draws: 2000, seed: 7 });
-  const days = e.started_at ? Math.floor((((e.ended_at ? new Date(e.ended_at) : new Date()) - new Date(e.started_at)) / 86_400_000)) + 1 : 0;
-  const v = verdict({ days, variants: rows, probabilities: probs, srmP: 1 });
+  const full = await loadExperiment(db, storeId, e.id);
+  if (full.variants.length < 2) return null;
+  const v = (await computeResults(db, storeId, full, { withDaily: false, draws: 2000 })).verdict;
   return { state: v.state, key: v.key ?? null, prob: v.prob ?? null };
 }
-
 const api = {
   /** experiments_list(p_store_id, p_status?, p_product_id?, p_search?) → { counts, items } */
   async experiments_list({ p_store_id, p_status = null, p_product_id = null, p_search = '' }, ctx) {
@@ -306,8 +347,11 @@ const api = {
         // Started: contents are locked; only names, auto-stop and the split for new visitors may change.
         if (variants.length !== e.variants.length) throw conflict('Les variantes ne peuvent plus changer après le démarrage', { code: 'AB_LOCKED' });
         assertTrafficTotal(variants);
+        // A new split makes the planned ratio differ before/after: the split check restarts from now.
+        const resplit = variants.some((v) => e.variants.find((x) => x.key === v.key)?.traffic_pct !== v.traffic_pct);
         for (const v of variants) await t.q('UPDATE public.store_experiment_variants SET name=$3, traffic_pct=$4 WHERE experiment_id=$1 AND key=$2', [e.id, v.key, v.name, v.traffic_pct]);
-        e = await t.one('UPDATE public.store_experiments SET name=$3, auto_stop=$4, version=version+1, updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING *', [e.id, p_store_id, name, autoStop]);
+        e = await t.one(`UPDATE public.store_experiments SET name=$3, auto_stop=$4, split_changed_at=CASE WHEN $5::boolean THEN now() ELSE split_changed_at END,
+            version=version+1, updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING *`, [e.id, p_store_id, name, autoStop, resplit]);
       }
       const saved = await loadExperiment(t, p_store_id, e.id);
       return present(saved, await loadSubject(t, p_store_id, saved).catch(() => null));
@@ -413,7 +457,8 @@ const api = {
     const { reverted, kept } = e.applied_winner ? await revertWinner(ctx, p_store_id, e, subject, true) : { reverted: [], kept: [] };
     const next = p_winner_key ? e.variants.find((v) => v.key === p_winner_key) : null;
     if (p_winner_key && !next) throw badRequest('Gagnant invalide', { code: 'AB_WINNER' });
-    return { reverted, kept, apply: next && !next.is_control ? next.change_keys || [] : [] };
+    const keep = next ? Object.keys(withoutKept(next.overrides, kept)) : [];
+    return { reverted, kept, apply: next && !next.is_control ? (next.change_keys || []).filter((k) => keep.includes(k)) : [] };
   },
 
   /**
@@ -431,11 +476,13 @@ const api = {
         if (e.status !== 'completed') throw conflict("L'expérience n'est pas terminée", { code: 'AB_STATE' });
         const winner = p_winner_key == null ? e.variants.find((v) => v.is_control) : e.variants.find((v) => v.key === p_winner_key);
         if (!winner) throw badRequest('Gagnant invalide', { code: 'AB_WINNER' });
+        await assertSubjectFree(t, p_store_id, e);
         let subject = await loadSubject(t, p_store_id, e, true);
         const { reverted, kept } = e.applied_winner ? await revertWinner(t, p_store_id, e, subject) : { reverted: [], kept: [] };
-        const apply = !winner.is_control && Object.keys(winner.overrides || {}).length > 0;
+        const next = { ...winner, overrides: withoutKept(winner.overrides, kept) };
+        const apply = !winner.is_control && Object.keys(next.overrides).length > 0;
         let applied = null;
-        if (apply) { subject = await loadSubject(t, p_store_id, e, true); applied = await applyWinner(t, p_store_id, e, winner, subject); }
+        if (apply) { subject = await loadSubject(t, p_store_id, e, true); applied = await applyWinner(t, p_store_id, e, next, subject); }
         await t.q(`UPDATE public.store_experiments SET winner_key=$2, applied_winner=$3, applied_fields=$4::jsonb, winner_history=winner_history || $5::jsonb,
             version=version+1, updated_at=now() WHERE id=$1`,
           [e.id, winner.key, apply, applied ? JSON.stringify(applied) : null, JSON.stringify([{ key: winner.key, applied: apply, kept, at: new Date().toISOString() }])]);

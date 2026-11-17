@@ -789,7 +789,7 @@ CREATE TABLE IF NOT EXISTS public.product_bundles (
 );
 
 -- ---------------------------------------------------------------------
--- product_options (8 columns)
+-- product_options (9 columns)
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.product_options (
   "created_at"                       timestamptz DEFAULT now() NOT NULL,
@@ -800,6 +800,7 @@ CREATE TABLE IF NOT EXISTS public.product_options (
   "type"                             text DEFAULT 'select' NOT NULL,
   "updated_at"                       timestamptz DEFAULT now() NOT NULL,
   "values"                           jsonb DEFAULT '[]'::jsonb NOT NULL,
+  "value_details"                    jsonb DEFAULT '{}'::jsonb NOT NULL,
   CONSTRAINT product_options_pkey PRIMARY KEY ("id")
 );
 

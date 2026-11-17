@@ -22,6 +22,7 @@ import { startAutomationWorker } from './lib/automationWebhooks.js';
 import { startExchangeRateWorker } from './lib/exchangeRates.js';
 import { startPushWorker } from './lib/pushWorker.js';
 import { startExperimentWorker } from './lib/experimentWorker.js';
+import { startMessengerWorker } from './lib/messengerStore.js';
 import { checkUnsubscribeToken } from './lib/marketing.js';
 
 const log = createLogger('server');
@@ -51,6 +52,7 @@ app.options('*', cors({ origin: true, credentials: true, maxAge: 86400 }));
 
 // Raw body for signature-verified webhooks, JSON everywhere else.
 app.use('/functions/v1/whatsapp-webhook', express.raw({ type: '*/*', limit: '2mb' }));
+app.use('/functions/v1/messenger-webhook', express.raw({ type: '*/*', limit: '2mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.text({ type: 'text/plain' }));
@@ -177,6 +179,7 @@ if (isMain) {
   startExchangeRateWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
+  startMessengerWorker(log);
   server.listen(config.port, () => {
     log.info('listening', { url: `http://localhost:${config.port}`, env: config.env, autoSchema: config.autoSchema });
   });

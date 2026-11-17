@@ -4,9 +4,12 @@ import { buildResults } from './experiments.js';
 import { compareValues } from './experimentStats.js';
 
 const DELIVERED = "(o.status='delivered' OR o.delivery_status='delivered')";
-const LIVE = "o.store_id=$1 AND o.experiment_id=$2 AND o.deleted_at IS NULL AND coalesce(o.status,'') <> 'abandoned'";
-// One buyer = the visitor whose signed assignment priced the order, else the phone (last 8 digits).
-const BUYER = "coalesce(o.experiment_visitor_id, right(regexp_replace(coalesce(o.client_phone,''),'\\D','','g'),8))";
+// Orders join the experiment through order_experiments, so an order counts for every test it took part in.
+const ORDERS = 'public.orders o JOIN public.order_experiments l ON l.order_id=o.id AND l.experiment_id=$2';
+const LIVE = "o.store_id=$1 AND o.deleted_at IS NULL AND coalesce(o.status,'') <> 'abandoned'";
+const CONFIRMED = "(o.confirmed_at IS NOT NULL OR o.status IN ('confirmed','shipped','transit','in_transit','delivered','returned'))";
+// One buyer = the visitor whose signed assignment the order carried, else the phone (last 8 digits).
+const BUYER = "coalesce(l.visitor_id, right(regexp_replace(coalesce(o.client_phone,''),'\\D','','g'),8))";
 
 const cleanFilter = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 150) : null);
 
@@ -18,23 +21,32 @@ export async function computeResults(db, storeId, e, { source = null, device = n
   const src = cleanFilter(source), dev = cleanFilter(device);
   const filtered = !!(src || dev);
   const expo = `x.experiment_id=$2 AND ($3::text IS NULL OR x.utm_source=$3) AND ($4::text IS NULL OR x.device=$4)`;
-  const orderScope = filtered ? `AND EXISTS (SELECT 1 FROM public.store_experiment_exposures x WHERE ${expo} AND x.visitor_id=o.experiment_visitor_id)` : 'AND $3::text IS NULL AND $4::text IS NULL';
+  const orderScope = filtered ? `AND EXISTS (SELECT 1 FROM public.store_experiment_exposures x WHERE ${expo} AND x.visitor_id=l.visitor_id)` : 'AND $3::text IS NULL AND $4::text IS NULL';
   const args = [storeId, e.id, src, dev];
   const exp = await db.q(`SELECT x.variant_key AS key, count(*)::int AS visitors FROM public.store_experiment_exposures x WHERE $1::uuid IS NOT NULL AND ${expo} GROUP BY 1`, args);
-  const ord = await db.q(`SELECT o.experiment_variant AS key, count(*)::int AS orders,
+  const ord = await db.q(`SELECT l.variant_key AS key, count(*)::int AS orders,
       count(DISTINCT ${BUYER})::int AS ordering,
-      count(*) FILTER (WHERE o.confirmed_at IS NOT NULL OR o.status IN ('confirmed','shipped','transit','in_transit','delivered','returned'))::int AS confirmed,
+      count(*) FILTER (WHERE ${CONFIRMED})::int AS confirmed,
+      count(DISTINCT ${BUYER}) FILTER (WHERE ${CONFIRMED})::int AS confirmed_buyers,
       count(*) FILTER (WHERE o.status IN ('rejected','cancelled','canceled','wrong_number'))::int AS rejected,
       count(*) FILTER (WHERE ${DELIVERED})::int AS delivered,
       count(*) FILTER (WHERE o.status='returned')::int AS returned,
       coalesce(sum(o.amount),0)::float8 AS revenue_all,
       coalesce(sum(o.amount) FILTER (WHERE ${DELIVERED}),0)::float8 AS revenue_delivered
-    FROM public.orders o WHERE ${LIVE} ${orderScope} GROUP BY 1`, args);
+    FROM ${ORDERS} WHERE ${LIVE} ${orderScope} GROUP BY 1`, args);
   // Delivered money per buying visitor (revenue, and profit = amount − cost × qty − product delivery cost).
-  const money = await db.q(`SELECT o.experiment_variant AS key, ${BUYER} AS buyer, sum(o.amount)::float8 AS revenue,
-      sum(o.amount - coalesce(p.cost,0) * greatest(coalesce(o.quantity,1),1) - coalesce(p.delivery_cost,0))::float8 AS profit
-    FROM public.orders o LEFT JOIN public.products p ON p.id=o.product_id
-    WHERE ${LIVE} ${orderScope} AND ${DELIVERED} GROUP BY 1,2`, args);
+  // In a basket with other products, a product test's profit only counts the tested product's own lines
+  // (their total and delivery fee, minus its cost × quantity), never the other products' money.
+  const money = await db.q(`SELECT l.variant_key AS key, ${BUYER} AS buyer, sum(o.amount)::float8 AS revenue,
+      sum(CASE WHEN $5::uuid IS NOT NULL AND it.others > 0 AND it.own_qty > 0
+        THEN it.own - coalesce(p.cost,0) * it.own_qty - coalesce(p.delivery_cost,0)
+        ELSE o.amount - coalesce(p.cost,0) * greatest(coalesce(o.quantity,1),1) - coalesce(p.delivery_cost,0) END)::float8 AS profit
+    FROM ${ORDERS} LEFT JOIN public.products p ON p.id=coalesce($5::uuid, o.product_id)
+    LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE i.product_id IS DISTINCT FROM $5::uuid) AS others,
+        coalesce(sum(i.line_total + coalesce(i.delivery_fee,0)) FILTER (WHERE i.product_id = $5::uuid),0) AS own,
+        coalesce(sum(i.quantity) FILTER (WHERE i.product_id = $5::uuid),0) AS own_qty
+      FROM public.order_items i WHERE i.order_id=o.id) it ON true
+    WHERE ${LIVE} ${orderScope} AND ${DELIVERED} GROUP BY 1,2`, [...args, e.target_type === 'product' ? e.product_id ?? null : null]);
   const funnel = await db.q(`SELECT ev.variant_key AS key, ev.event, count(DISTINCT ev.visitor_id)::int AS n FROM public.store_experiment_events ev
     WHERE ev.experiment_id=$2 AND $1::uuid IS NOT NULL ${filtered ? `AND EXISTS (SELECT 1 FROM public.store_experiment_exposures x WHERE ${expo} AND x.visitor_id=ev.visitor_id)` : 'AND $3::text IS NULL AND $4::text IS NULL'} GROUP BY 1,2`, args);
   const counts = {};
@@ -48,12 +60,19 @@ export async function computeResults(db, storeId, e, { source = null, device = n
     daily = await db.q(`SELECT day::text, key, sum(visitors)::int AS visitors, sum(orders)::int AS orders FROM (
         SELECT (x.first_seen_at AT TIME ZONE 'Africa/Tunis')::date AS day, x.variant_key AS key, count(*) AS visitors, 0 AS orders FROM public.store_experiment_exposures x WHERE $1::uuid IS NOT NULL AND ${expo} GROUP BY 1,2
         UNION ALL
-        SELECT (o.created_at AT TIME ZONE 'Africa/Tunis')::date, o.experiment_variant, 0, count(*) FROM public.orders o WHERE ${LIVE} ${orderScope} GROUP BY 1,2) d
+        SELECT (o.created_at AT TIME ZONE 'Africa/Tunis')::date, l.variant_key, 0, count(*) FROM ${ORDERS} WHERE ${LIVE} ${orderScope} GROUP BY 1,2) d
       GROUP BY 1,2 ORDER BY 1,2`, args);
   }
   const span = await db.one(`SELECT CASE WHEN $1::timestamptz IS NULL THEN 0 ELSE
       ((coalesce($2::timestamptz, now()) AT TIME ZONE 'Africa/Tunis')::date - ($1::timestamptz AT TIME ZONE 'Africa/Tunis')::date + 1) END::int AS days`, [e.started_at, e.ended_at]);
-  const out = buildResults({ experiment: e, variants: e.variants, counts, daily, days: span?.days ?? 0, compareMoney: compareValues, draws });
+  // After a split change only visitors who arrived since then are compared with the new planned split.
+  let srmVisitors = null;
+  if (e.split_changed_at) {
+    const since = await db.q(`SELECT x.variant_key AS key, count(*)::int AS visitors FROM public.store_experiment_exposures x
+      WHERE $1::uuid IS NOT NULL AND ${expo} AND x.first_seen_at >= $5::timestamptz GROUP BY 1`, [...args, e.split_changed_at]);
+    srmVisitors = Object.fromEntries(since.map((r) => [r.key, r.visitors]));
+  }
+  const out = buildResults({ experiment: e, variants: e.variants, counts, daily, days: span?.days ?? 0, compareMoney: compareValues, draws, srmVisitors });
   return { ...out, filters: { source: src, device: dev, orders_need_visitor: filtered } };
 }
 

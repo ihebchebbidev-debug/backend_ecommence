@@ -35,8 +35,10 @@ export function compareValues(arms, controlKey, { draws = 4000, seed = 1 } = {})
   const best = arms.map(() => 0), beat = arms.map(() => 0), lifts = arms.map(() => []);
   for (let i = 0; i < draws; i += 1) {
     const s = arms.map((a) => drawPerVisitor(a, rand));
-    let top = 0; for (let j = 1; j < s.length; j += 1) if (s[j] > s[top]) top = j;
-    best[top] += 1;
+    // Ties (e.g. no delivered order anywhere: every arm draws 0) share the "best" credit instead of going to A.
+    const max = Math.max(...s);
+    const tops = s.reduce((t, x, j) => (x === max ? [...t, j] : t), []);
+    for (const j of tops) best[j] += 1 / tops.length;
     s.forEach((x, j) => { if (j === ctrl) return; if (x > s[ctrl]) beat[j] += 1; lifts[j].push(s[ctrl] !== 0 ? x / Math.abs(s[ctrl]) - Math.sign(s[ctrl]) : 0); });
   }
   return Object.fromEntries(arms.map((a, j) => {

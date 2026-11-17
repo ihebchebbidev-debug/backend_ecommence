@@ -4,6 +4,7 @@
 import { badRequest, ApiError } from '../lib/errors.js';
 import { id, text, couponCode, priceCheckout, major, money } from '../lib/commerce.js';
 import { orderActor, idempotencyKey, once, setActor } from './mobileOrders.js';
+import { cleanChoice } from '../lib/productOptions.js';
 import { ALL_PLANS_UNLOCKED } from './billing.js';
 
 const conflict = (message, code) => new ApiError(409, message, { code });
@@ -16,9 +17,12 @@ export function cleanItems(items) {
     if (!item || typeof item !== 'object') throw badRequest('Invalid items');
     const qty = Number(item.quantity);
     if (!Number.isInteger(qty) || qty < 1 || qty > 1000) throw badRequest('Invalid quantity');
-    return item.bundle_id ? { product_id: id(item.product_id), bundle_id: id(item.bundle_id), bundle_count: qty } : { product_id: id(item.product_id), quantity: qty };
+    if (item.bundle_id) return { product_id: id(item.product_id), bundle_id: id(item.bundle_id), bundle_count: qty };
+    const choice = cleanChoice(item.option_values);
+    return { product_id: id(item.product_id), quantity: qty, ...(choice ? { option_values: choice } : {}) };
   });
 }
+
 
 function cleanCustomer(c) {
   if (!c || typeof c !== 'object') throw badRequest('Invalid customer');
@@ -67,7 +71,7 @@ export default {
     const items = cleanItems(args.p_items);
     const code = couponCode(args.p_coupon ?? '');
     const currency = await shopCurrency(ctx, actor.storeId);
-    return summary(await priceCheckout(ctx, actor.storeId, items, currency, code, false));
+    return summary(await priceCheckout(ctx, actor.storeId, items, currency, code, false, { sellerOrder: true }));
   },
 
   async mobile_create_order(args, ctx) {
@@ -79,7 +83,7 @@ export default {
     return ctx.tx(async t => once(t, actor.storeId, key, 'order_create', async () => {
       await setActor(t, actor);
       const currency = await shopCurrency(t, actor.storeId);
-      const quote = await priceCheckout(t, actor.storeId, items, currency, code, true);
+      const quote = await priceCheckout(t, actor.storeId, items, currency, code, true, { sellerOrder: true });
       if (code && !ALL_PLANS_UNLOCKED) {
         const plan = await t.one(`SELECT coalesce(o.is_enabled,pl.has_coupons,false) AS allowed FROM public.platform_stores s
           LEFT JOIN public.store_feature_overrides o ON o.store_id=s.id AND o.feature_key='has_coupons'
@@ -127,7 +131,7 @@ export default {
           WHERE p.id = i.product_id AND p.stock IS NOT NULL`, [orderId]);
       }
       await t.q('DELETE FROM public.order_items WHERE order_id=$1', [orderId]);
-      const quote = await priceCheckout(t, actor.storeId, items, currency, '', true);
+      const quote = await priceCheckout(t, actor.storeId, items, currency, '', true, { sellerOrder: true });
       const redemption = await t.one('SELECT coupon_id FROM public.coupon_redemptions WHERE order_id=$1 LIMIT 1', [orderId]);
       const coupon = redemption ? await t.one('SELECT type, value::text FROM public.coupons WHERE id=$1', [redemption.coupon_id]) : null;
       const base = money(String(quote.subtotal), currency) - money(String(quote.offerDiscount), currency);

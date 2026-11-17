@@ -18,13 +18,27 @@ export async function variantForToken(db, storeId, productId, token) {
   return { experimentId: a.experimentId, key: row.key, visitorId: a.visitorId, targetType: row.target_type, overrides: priced ? (row.overrides || {}) : {} };
 }
 
-/** Record which variant an order (or unfinished checkout) was priced with. */
+/** Every distinct test the checkout lines carry, the pricing (product) test first. */
+export function orderExperiments(quote) {
+  const all = [];
+  for (const r of quote?.rows ?? []) for (const x of (r.experiments ?? (r.experiment ? [r.experiment] : []))) {
+    if (x && !all.some((y) => y.experimentId === x.experimentId)) all.push(x);
+  }
+  return all.sort((a, b) => (a.targetType === 'product' ? 0 : 1) - (b.targetType === 'product' ? 0 : 1));
+}
+
+/** Record which variants an order (or unfinished checkout) took part in. */
 export async function recordOrderExperiment(db, orderId, quote) {
-  // Product tests win over page/order-form tests when a basket carries several.
-  const hit = quote?.rows?.find((r) => r.experiment?.targetType === 'product') ?? quote?.rows?.find((r) => r.experiment);
+  const hits = orderExperiments(quote);
   // No token on this attempt: keep what an earlier capture recorded (a promoted order stays attributed).
-  if (!hit) return;
+  if (!hits.length) return;
+  const hit = hits[0];
   await db.q(`UPDATE public.orders SET experiment_id = $2, experiment_variant = $3, experiment_visitor_id = $4
      WHERE id = $1 AND (experiment_id, experiment_variant, experiment_visitor_id) IS DISTINCT FROM ($2::uuid, $3::text, $4::text)`,
-    [orderId, hit.experiment.experimentId, hit.experiment.key, hit.experiment.visitorId || null]);
+    [orderId, hit.experimentId, hit.key, hit.visitorId || null]);
+  for (const x of hits) {
+    await db.q(`INSERT INTO public.order_experiments (order_id, experiment_id, variant_key, visitor_id) VALUES ($1, $2, $3, $4)
+      ON CONFLICT (order_id, experiment_id) DO UPDATE SET variant_key = EXCLUDED.variant_key, visitor_id = EXCLUDED.visitor_id`,
+      [orderId, x.experimentId, x.key, x.visitorId || null]);
+  }
 }

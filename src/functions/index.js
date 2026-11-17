@@ -32,6 +32,8 @@ import adminDeleteAuthUser from './admin-delete-auth-user.js';
 import whatsappRegister from './whatsapp-register.js';
 import whatsappWebhook from './whatsapp-webhook.js';
 import automationWebhooks from './automation-webhooks.js';
+import messengerWebhook from './messenger-webhook.js';
+import messengerOauth from './messenger-oauth.js';
 
 /** name → { handler, verifyJwt } — verifyJwt matches supabase/config.toml. */
 export const edgeFunctions = {
@@ -58,6 +60,9 @@ export const edgeFunctions = {
   'whatsapp-register': { handler: whatsappRegister, verifyJwt: true },
   'whatsapp-webhook': { handler: whatsappWebhook, verifyJwt: false },
   'automation-webhooks': { handler: automationWebhooks, verifyJwt: true },
+  // Meta calls these directly: the webhook is signed with the app secret, the login return carries a single-use state.
+  'messenger-webhook': { handler: messengerWebhook, verifyJwt: false },
+  'messenger-oauth': { handler: messengerOauth, verifyJwt: false },
 };
 
 export const functionsRouter = express.Router();

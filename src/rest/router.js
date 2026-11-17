@@ -10,6 +10,7 @@ import { autoSchemaEnabled, ensureShape, ensureColumns, ensureTable, withSelfHea
 import { expectedSchema } from '../db/schemaModel.js';
 import { metaSettingWritable, metaWritePredicate } from './metaWriteGuard.js';
 import { validateLandingContent } from '../lib/salesLanding.js';
+import { cleanValueDetails } from '../lib/productOptions.js';
 
 export const restRouter = express.Router();
 
@@ -496,6 +497,14 @@ restRouter.delete(
   }),
 );
 
+const parseDetails = (v) => { if (typeof v !== 'string') return v; try { return JSON.parse(v); } catch { return undefined; } };
+/** Values of the option row a PATCH targets (when the update does not resend them). */
+async function currentOptionValues(ctx, row, query) {
+  const raw = row?.id ?? (typeof query?.id === 'string' ? query.id.replace(/^eq\./, '') : null);
+  if (!raw || !/^[0-9a-f-]{36}$/i.test(raw)) return [];
+  return (await ctx.one('SELECT values FROM public.product_options WHERE id=$1', [raw]))?.values ?? [];
+}
+
 function hasFilter(query) {
   return Object.keys(query).some((k) => !['select', 'order', 'limit', 'offset', 'on_conflict', 'columns'].includes(k));
 }
@@ -503,6 +512,9 @@ function hasFilter(query) {
 /** Extra guard for writes: the payload's store/user must belong to the caller. */
 async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
   if (table === 'store_sales_pages' && row?.content != null) validateLandingContent(row.content);
+  // Styled descriptions use the sales-page block format; option details are checked against the option's values.
+  if (table === 'products' && row?.content_blocks != null) validateLandingContent({ blocks: row.content_blocks });
+  if (table === 'product_options' && row && 'value_details' in row) row.value_details = cleanValueDetails(parseDetails(row.value_details), row.values ?? await currentOptionValues(ctx, row, query));
   if (table === 'store_settings' && !metaSettingWritable(row)) throw forbidden('Use the protected Meta configuration endpoint');
   if (ctx.isServiceRole) return;
   if (policy.scope === 'denied') throw forbidden(`table "${table}" is not writable over the data API`);

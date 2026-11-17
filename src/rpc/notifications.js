@@ -11,6 +11,7 @@ export async function allowedTypes(ctx, storeId) {
   if (await ctx.hasStorePermission(storeId,'canManageInventory')) types.push('low_stock');
   if (await ctx.hasStorePermission(storeId,'canManageSettings')) types.push('plan_quota', 'plan_update');
   if (await ctx.hasStorePermission(storeId,'canViewAnalytics') || await ctx.hasStorePermission(storeId,'canManageProducts')) types.push('experiment_ended');
+  if (await ctx.hasStorePermission(storeId,'canManageCustomers')) types.push('messenger_message');
   return types;
 }
 export default {

@@ -145,7 +145,15 @@ export const policies = {
   store_experiment_variants: denied(),
   store_experiment_exposures: denied(),
   store_experiment_events: denied(),
+  order_experiments: denied(),
   api_request_logs: denied(),
+  // Messenger & Instagram: page tokens, customer chats and webhook bodies only through rpc/messenger.js.
+  store_messenger_connections: denied(),
+  store_messenger_oauth: denied(),
+  auth_google_handoffs: denied(),
+  store_messenger_conversations: denied(),
+  store_messenger_messages: denied(),
+  store_messenger_webhook_inbox: denied(),
 };
 
 export function policyFor(table) {
