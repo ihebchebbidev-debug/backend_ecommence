@@ -3,7 +3,8 @@
 import { buildResults } from './experiments.js';
 import { compareValues } from './experimentStats.js';
 
-const DELIVERED = "(o.status='delivered' OR o.delivery_status='delivered')";
+// A returned, cancelled or rejected order never counts as delivered, even if its delivery status still says so.
+const DELIVERED = "((o.status='delivered' OR o.delivery_status='delivered') AND coalesce(o.status,'') NOT IN ('returned','cancelled','canceled','rejected','wrong_number','refunded'))";
 // Orders join the experiment through order_experiments, so an order counts for every test it took part in.
 const ORDERS = 'public.orders o JOIN public.order_experiments l ON l.order_id=o.id AND l.experiment_id=$2';
 const LIVE = "o.store_id=$1 AND o.deleted_at IS NULL AND coalesce(o.status,'') <> 'abandoned'";
@@ -37,8 +38,10 @@ export async function computeResults(db, storeId, e, { source = null, device = n
   // Delivered money per buying visitor (revenue, and profit = amount − cost × qty − product delivery cost).
   // In a basket with other products, a product test's profit only counts the tested product's own lines
   // (their total and delivery fee, minus its cost × quantity), never the other products' money.
+  // Page and form tests count the whole basket: every line's cost × quantity and each product's delivery cost once.
   const money = await db.q(`SELECT l.variant_key AS key, ${BUYER} AS buyer, sum(o.amount)::float8 AS revenue,
-      sum(CASE WHEN $5::uuid IS NOT NULL AND it.others > 0 AND it.own_qty > 0
+      sum(CASE WHEN $5::uuid IS NULL AND basket.lines > 0 THEN o.amount - basket.cost
+        WHEN $5::uuid IS NOT NULL AND it.others > 0 AND it.own_qty > 0
         THEN it.own - coalesce(p.cost,0) * it.own_qty - coalesce(p.delivery_cost,0)
         ELSE o.amount - coalesce(p.cost,0) * greatest(coalesce(o.quantity,1),1) - coalesce(p.delivery_cost,0) END)::float8 AS profit
     FROM ${ORDERS} LEFT JOIN public.products p ON p.id=coalesce($5::uuid, o.product_id)
@@ -46,6 +49,9 @@ export async function computeResults(db, storeId, e, { source = null, device = n
         coalesce(sum(i.line_total + coalesce(i.delivery_fee,0)) FILTER (WHERE i.product_id = $5::uuid),0) AS own,
         coalesce(sum(i.quantity) FILTER (WHERE i.product_id = $5::uuid),0) AS own_qty
       FROM public.order_items i WHERE i.order_id=o.id) it ON true
+    LEFT JOIN LATERAL (SELECT coalesce(sum(g.lines),0) AS lines, coalesce(sum(g.cost + g.delivery_cost),0) AS cost FROM (
+        SELECT count(*) AS lines, sum(coalesce(bp.cost,0) * greatest(coalesce(i.quantity,1),1)) AS cost, max(coalesce(bp.delivery_cost,0)) AS delivery_cost
+          FROM public.order_items i LEFT JOIN public.products bp ON bp.id=i.product_id WHERE i.order_id=o.id GROUP BY i.product_id) g) basket ON true
     WHERE ${LIVE} ${orderScope} AND ${DELIVERED} GROUP BY 1,2`, [...args, e.target_type === 'product' ? e.product_id ?? null : null]);
   const funnel = await db.q(`SELECT ev.variant_key AS key, ev.event, count(DISTINCT ev.visitor_id)::int AS n FROM public.store_experiment_events ev
     WHERE ev.experiment_id=$2 AND $1::uuid IS NOT NULL ${filtered ? `AND EXISTS (SELECT 1 FROM public.store_experiment_exposures x WHERE ${expo} AND x.visitor_id=ev.visitor_id)` : 'AND $3::text IS NULL AND $4::text IS NULL'} GROUP BY 1,2`, args);
@@ -63,8 +69,12 @@ export async function computeResults(db, storeId, e, { source = null, device = n
         SELECT (o.created_at AT TIME ZONE 'Africa/Tunis')::date, l.variant_key, 0, count(*) FROM ${ORDERS} WHERE ${LIVE} ${orderScope} GROUP BY 1,2) d
       GROUP BY 1,2 ORDER BY 1,2`, args);
   }
+  // Days running = started 24-hour periods of active time (day 1 starts at launch); paused time never counts
+  // towards the minimum duration, whether the pause is finished (paused_seconds) or still going on (paused_at).
   const span = await db.one(`SELECT CASE WHEN $1::timestamptz IS NULL THEN 0 ELSE
-      ((coalesce($2::timestamptz, now()) AT TIME ZONE 'Africa/Tunis')::date - ($1::timestamptz AT TIME ZONE 'Africa/Tunis')::date + 1) END::int AS days`, [e.started_at, e.ended_at]);
+      floor(greatest(0, extract(epoch FROM (coalesce($2::timestamptz, now()) - $1::timestamptz)) - $3::integer
+        - CASE WHEN $4::timestamptz IS NULL THEN 0 ELSE greatest(0, extract(epoch FROM (coalesce($2::timestamptz, now()) - $4::timestamptz))) END) / 86400) + 1 END::int AS days`,
+    [e.started_at, e.ended_at, Number(e.paused_seconds) || 0, e.status === 'paused' ? e.paused_at : null]);
   // After a split change only visitors who arrived since then are compared with the new planned split.
   let srmVisitors = null;
   if (e.split_changed_at) {

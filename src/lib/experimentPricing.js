@@ -29,6 +29,16 @@ export function orderExperiments(quote) {
 
 /** Record which variants an order (or unfinished checkout) took part in. */
 export async function recordOrderExperiment(db, orderId, quote) {
+  // A product test only keeps an order whose final basket still holds the tested product
+  // (an unfinished checkout can drop it before the order is placed). Page/form links stay.
+  if (Array.isArray(quote?.rows)) {
+    const productIds = [...new Set(quote.rows.map((r) => r.product?.id).filter(Boolean))];
+    await db.q(`DELETE FROM public.order_experiments l USING public.store_experiments e
+      WHERE l.order_id=$1 AND e.id=l.experiment_id AND e.target_type='product' AND NOT (e.product_id = ANY($2::uuid[]))`, [orderId, productIds]);
+    await db.q(`UPDATE public.orders o SET experiment_id=NULL, experiment_variant=NULL, experiment_visitor_id=NULL
+      FROM public.store_experiments e
+      WHERE o.id=$1 AND e.id=o.experiment_id AND e.target_type='product' AND NOT (e.product_id = ANY($2::uuid[]))`, [orderId, productIds]);
+  }
   const hits = orderExperiments(quote);
   // No token on this attempt: keep what an earlier capture recorded (a promoted order stays attributed).
   if (!hits.length) return;

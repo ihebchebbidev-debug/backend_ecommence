@@ -242,16 +242,21 @@ async function assign(ctx, experimentId, visitorId, abToken, meta) {
   const ua = String(ctx.requestHeaders?.['user-agent'] || '');
   if (isBot(ua) || !validVisitor(visitorId)) return null;
   if (resolveLimited(String(ctx.requestIp || ''))) return null;
-  const variants = await ctx.q('SELECT key, is_control, traffic_pct, overrides FROM public.store_experiment_variants WHERE experiment_id=$1 ORDER BY key', [experimentId]);
+  // Re-check "running" under a share lock: a pause/stop (FOR UPDATE) cannot commit between this check and the
+  // exposure write, so nobody is shown a variant (or counted) after the test stopped.
+  return ctx.tx(async (t) => {
+  const running = await t.one(`SELECT id FROM public.store_experiments WHERE id=$1 AND status='running' FOR SHARE`, [experimentId]);
+  if (!running) return null;
+  const variants = await t.q('SELECT key, is_control, traffic_pct, overrides FROM public.store_experiment_variants WHERE experiment_id=$1 ORDER BY key', [experimentId]);
   if (variants.length < 2) return null;
-  const known = await ctx.one('SELECT variant_key FROM public.store_experiment_exposures WHERE experiment_id=$1 AND visitor_id=$2', [experimentId, visitorId]);
+  const known = await t.one('SELECT variant_key FROM public.store_experiment_exposures WHERE experiment_id=$1 AND visitor_id=$2', [experimentId, visitorId]);
   const tok = verifyAssignment(config.jwtSecret, abToken);
   let key = known?.variant_key
     || (tok && tok.experimentId === experimentId && tok.visitorId === visitorId && variants.some((v) => v.key === tok.key) ? tok.key : null)
     || pickVariant(variants, bucketOf(experimentId, visitorId));
   if (!variants.some((v) => v.key === key)) key = variants[0].key;
   const m = meta && typeof meta === 'object' ? meta : {};
-  const row = await ctx.one(`INSERT INTO public.store_experiment_exposures (experiment_id, visitor_id, variant_key, device, utm_source, utm_campaign, ad_id)
+  const row = await t.one(`INSERT INTO public.store_experiment_exposures (experiment_id, visitor_id, variant_key, device, utm_source, utm_campaign, ad_id)
       VALUES ($1,$2,$3,$4,$5,$6,$7)
       ON CONFLICT (experiment_id, visitor_id) DO UPDATE SET last_seen_at=now() RETURNING variant_key`,
     [experimentId, visitorId, key, parseUserAgent(ua).device || null, cleanTag(m.utm_source), cleanTag(m.utm_campaign), cleanTag(m.ad_id)]);
@@ -260,6 +265,7 @@ async function assign(ctx, experimentId, visitorId, abToken, meta) {
   // Re-use a still-valid token so checkout retries keep the same request content.
   const token = tok && tok.experimentId === experimentId && tok.key === key && tok.visitorId === visitorId ? abToken : signAssignment(config.jwtSecret, experimentId, key, visitorId);
   return { experiment_id: experimentId, variant_key: key, overrides: v.is_control ? {} : v.overrides, token, preview: false };
+  });
 }
 async function previewFor(ctx, storeId, token, where, params) {
   const p = token ? verifyPreview(config.jwtSecret, token) : null;
@@ -280,6 +286,8 @@ const api = {
   /** experiments_list(p_store_id, p_status?, p_product_id?, p_search?) → { counts, items } */
   async experiments_list({ p_store_id, p_status = null, p_product_id = null, p_search = '' }, ctx) {
     await access(ctx, p_store_id, [MANAGE, STATS]);
+    // Visitors and the probable winner are statistics: product managers without that permission get the list only.
+    const canStats = await ctx.hasStorePermission(p_store_id, STATS);
     const status = STATUSES.includes(p_status) ? p_status : null;
     const product = p_product_id ? id(p_product_id) : null;
     const term = `%${String(p_search || '').trim().slice(0, 80).replace(/[%_\\]/g, (c) => '\\' + c)}%`;
@@ -297,10 +305,14 @@ const api = {
      WHERE e.store_id=$1 AND ($2::text IS NULL OR e.status=$2) AND ($3::uuid IS NULL OR e.product_id=$3)
        AND (e.name ILIKE $4 OR coalesce(p.name,'') ILIKE $4 OR coalesce(sp.name,'') ILIKE $4)
      ORDER BY (e.status IN ('running','paused')) DESC, e.updated_at DESC LIMIT 200`, [p_store_id, status, product, term]);
-    for (const it of items) {
-      it.target_name = it.target_type === 'sales_page' ? it.page_name : it.target_type === 'checkout_form' ? null : it.product_name;
-      it.leader = it.status === 'completed' ? (it.winner_key ? { state: 'winner', key: it.winner_key, prob: null } : null)
-        : it.status === 'draft' ? null : await leaderFor(ctx, p_store_id, it).catch(() => null);
+    for (const it of items) it.target_name = it.target_type === 'sales_page' ? it.page_name : it.target_type === 'checkout_form' ? null : it.product_name;
+    // Probable winners are computed a few at a time instead of one after another.
+    for (let i = 0; i < items.length; i += 5) {
+      await Promise.all(items.slice(i, i + 5).map(async (it) => {
+        if (!canStats) { it.visitors = null; it.leader = null; return; }
+        it.leader = it.status === 'completed' ? (it.winner_key ? { state: 'winner', key: it.winner_key, prob: null } : null)
+          : it.status === 'draft' ? null : await leaderFor(ctx, p_store_id, it).catch(() => null);
+      }));
     }
     return { store_id: p_store_id, counts, items };
   },
@@ -388,7 +400,7 @@ const api = {
       assertStartable(rows);
       await writeVariants(t, e.id, rows);
       await t.q('UPDATE public.store_experiment_variants SET source_snapshot=$2::jsonb WHERE experiment_id=$1', [e.id, JSON.stringify(subjectValues(e.target_type, subject))]);
-      await t.one(`UPDATE public.store_experiments SET status='running', started_at=now(), paused_at=NULL, version=version+1, updated_at=now() WHERE id=$1 RETURNING id`, [e.id]);
+      await t.one(`UPDATE public.store_experiments SET status='running', started_at=now(), paused_at=NULL, paused_seconds=0, version=version+1, updated_at=now() WHERE id=$1 RETURNING id`, [e.id]);
       return present(await loadExperiment(t, p_store_id, e.id), subject);
     }).catch(busy);
   },
@@ -413,7 +425,7 @@ const api = {
       versionGuard(e, p_version);
       if (e.status !== 'paused') throw conflict("L'expérience n'est pas en pause", { code: 'AB_STATE' });
       await loadSubject(t, p_store_id, e);
-      await t.q(`UPDATE public.store_experiments SET status='running', paused_at=NULL, version=version+1, updated_at=now() WHERE id=$1`, [e.id]);
+      await t.q(`UPDATE public.store_experiments SET status='running', paused_seconds=paused_seconds + CASE WHEN paused_at IS NULL THEN 0 ELSE greatest(0, floor(extract(epoch FROM (now()-paused_at))))::int END, paused_at=NULL, version=version+1, updated_at=now() WHERE id=$1`, [e.id]);
       return present(await loadExperiment(t, p_store_id, e.id));
     }).catch(busy);
   },
@@ -440,7 +452,7 @@ const api = {
           if (p_backup === true && e.target_type === 'product') backupId = await backupProduct(t, subject.id);
           applied = await applyWinner(t, p_store_id, e, winner, subject);
         }
-        await t.q(`UPDATE public.store_experiments SET status='completed', ended_at=now(), paused_at=NULL, winner_key=$2, applied_winner=$3,
+        await t.q(`UPDATE public.store_experiments SET status='completed', ended_at=now(), paused_seconds=paused_seconds + CASE WHEN paused_at IS NULL THEN 0 ELSE greatest(0, floor(extract(epoch FROM (now()-paused_at))))::int END, paused_at=NULL, winner_key=$2, applied_winner=$3,
             applied_fields=$4::jsonb, backup_product_id=$5, winner_history=winner_history || $6::jsonb, version=version+1, updated_at=now() WHERE id=$1`,
           [e.id, winner.key, apply, applied ? JSON.stringify(applied) : null, backupId, JSON.stringify([{ key: winner.key, applied: apply, at: new Date().toISOString() }])]);
         return present(await loadExperiment(t, p_store_id, e.id), apply ? await loadSubject(t, p_store_id, e) : null);

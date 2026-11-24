@@ -2,7 +2,7 @@ import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import { config, checkConfig } from './config.js';
-import { pool } from './db.js';
+import { pool, tx } from './db.js';
 import { authContext } from './middleware/auth.js';
 import { requestLog } from './middleware/requestLog.js';
 import { errorHandler } from './lib/errors.js';
@@ -178,7 +178,7 @@ if (isMain) {
   startAutomationWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startExchangeRateWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
-  startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
+  startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
   startMessengerWorker(log);
   server.listen(config.port, () => {
     log.info('listening', { url: `http://localhost:${config.port}`, env: config.env, autoSchema: config.autoSchema });

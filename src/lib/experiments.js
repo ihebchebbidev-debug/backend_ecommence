@@ -342,6 +342,8 @@ export function verdict({ days, variants, probabilities, srmP, metric = 'orders'
   const money = MONEY_METRICS.includes(metric);
   if (money) Object.assign(progress, { delivered: variants.reduce((s, v) => s + (v.delivered || 0), 0), needDelivered: rules.minOrders });
   if (srmP < 0.001) return { state: 'srm', progress };
+  // More buyers than visitors means broken attribution: never name (or auto-stop on) a winner from it.
+  if (variants.some((v) => v.conversion_anomaly)) return { state: 'data_issue', progress };
   if (days < rules.minDays || minVisitors < rules.minVisitors || orders < rules.minOrders || (money && progress.delivered < rules.minOrders)) return { state: 'collecting', progress };
   const leader = Object.entries(probabilities).sort((a, b) => b[1].probBest - a[1].probBest)[0];
   if (leader && leader[1].probBest >= rules.winProb) return { state: 'winner', key: leader[0], prob: leader[1].probBest, progress };

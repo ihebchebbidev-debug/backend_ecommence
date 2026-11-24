@@ -113,3 +113,6 @@ INSERT INTO public.order_experiments (order_id, experiment_id, variant_key, visi
 
 -- Last time the split changed while visitors were being split: the split check only uses visitors seen after it.
 ALTER TABLE public.store_experiments ADD COLUMN IF NOT EXISTS split_changed_at timestamptz;
+
+-- Time spent paused (seconds, finished pauses only): "days running" and the minimum duration count active time only.
+ALTER TABLE public.store_experiments ADD COLUMN IF NOT EXISTS paused_seconds integer DEFAULT 0 NOT NULL;
