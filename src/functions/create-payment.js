@@ -80,20 +80,19 @@ export default async function createPayment(req, res, ctx) {
       if (!planCodeForPayment) return json(res, { error: 'plan_code is required for subscription' }, 400);
 
       const plan = await ctx.q(
-        'SELECT price_usd, name FROM public.plans WHERE code=$1 AND is_active=true',
+        'SELECT price_tnd, name FROM public.plans WHERE code=$1 AND is_active=true',
         [planCodeForPayment],
       ).then((r) => r[0]);
       if (!plan) return json(res, { error: 'Plan not found or inactive' }, 400);
 
-      amountUsd = Number(plan.price_usd);
-      if (amountUsd <= 0) return json(res, { error: 'This plan has no payment required' }, 400);
-
-      const rate = await getUsdToTndRate();
-      if (!rate) return json(res, { error: 'Exchange rate not configured' }, 500);
-
-      exchangeRate = rate;
-      amountTnd = Math.round(amountUsd * exchangeRate * 1000) / 1000;
-      description = `Subscription — ${plan.name}`;
+      // Subscriptions are priced natively in TND — charge the plan's TND price directly, no conversion.
+      amountTnd = Number(plan.price_tnd);
+      if (!(amountTnd > 0)) return json(res, { error: 'This plan has no payment required' }, 400);
+      amountUsd = 0;
+      displayCurrency = 'TND';
+      paymentCurrency = 'TND';
+      exchangeRate = 1;
+      description = `Abonnement — ${plan.name}`;
     } else {
       return json(res, { error: 'Invalid purpose' }, 400);
     }

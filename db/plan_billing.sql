@@ -1,6 +1,9 @@
 -- Plans: Essentiel / Expansion / Performance / Prestige (billing only; features identical).
 -- Every recorded order is counted once into store_plan_usage by trigger, whatever path created it.
 -- Unpaid overage commissions hide that order's customer data until paid, cancelled or settled.
+-- Billing is denominated natively in TND: quotas, overage and commission are all TND. The
+-- legacy *_usd column/field names are kept for contract stability but now hold TND values
+-- (one-time cutover at the bottom of this file converts any pre-existing USD rows).
 
 CREATE TABLE IF NOT EXISTS public.store_plan_state (
   store_id            uuid PRIMARY KEY,
@@ -43,8 +46,12 @@ CREATE TABLE IF NOT EXISTS public.store_plan_events (
 );
 CREATE INDEX IF NOT EXISTS store_plan_events_store_idx ON public.store_plan_events (store_id, created_at DESC);
 
+-- Tracks one-time data migrations applied to the billing tables.
+CREATE TABLE IF NOT EXISTS public.plan_billing_migrations (key text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+
+-- Monthly order-value quota per plan, in TND (legacy function name; returns TND).
 CREATE OR REPLACE FUNCTION public.plan_quota_usd(p_code text) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE p_code WHEN 'expansion' THEN 150000::numeric WHEN 'performance' THEN 350000::numeric ELSE NULL END
+  SELECT CASE p_code WHEN 'expansion' THEN 465000::numeric WHEN 'performance' THEN 1085000::numeric ELSE NULL END
 $$;
 
 CREATE OR REPLACE FUNCTION public.plan_rank(p_code text) RETURNS int LANGUAGE sql IMMUTABLE AS $$
@@ -105,7 +112,7 @@ END $$;
 
 -- Quota still free in the current cycle, ignoring the unpaid overage parts already beyond it.
 CREATE OR REPLACE FUNCTION public.plan_cycle_free(p_store uuid, p_quota numeric, p_cycle timestamptz, p_carry numeric) RETURNS numeric LANGUAGE sql STABLE AS $$
-  SELECT greatest(p_quota - coalesce(sum(value_usd - CASE WHEN commission_status = 'unpaid' THEN overage_usd ELSE 0 END), 0) - p_carry, 0)
+  SELECT greatest(p_quota - coalesce(sum(value_tnd - CASE WHEN commission_status = 'unpaid' THEN overage_usd ELSE 0 END), 0) - p_carry, 0)
     FROM public.store_plan_usage WHERE store_id = p_store AND cycle_start = p_cycle
 $$;
 
@@ -144,22 +151,25 @@ BEGIN
   rate := public.plan_usd_rate(NEW.currency);
   tnd_rate := public.plan_usd_rate('TND');
   v_usd := round(greatest(coalesce(NEW.amount,0),0) / rate, 2);
-  v_tnd := round(v_usd * tnd_rate, 3);
+  -- TND-native orders consume the TND quota exactly; only foreign-currency orders convert through USD.
+  v_tnd := CASE WHEN upper(coalesce(NEW.currency,'USD')) = 'TND'
+    THEN round(greatest(coalesce(NEW.amount,0),0), 3)
+    ELSE round(v_usd * tnd_rate, 3) END;
   q := public.plan_quota_usd(st.plan_code);
   IF st.plan_code = 'prestige' THEN
     over := 0;
   ELSIF q IS NOT NULL THEN
     cur := public.plan_cycle_start(st.cycle_anchor, now());
     free_q := public.plan_cycle_free(NEW.store_id, q, cur, st.cycle_carry_usd);
-    over := greatest(v_usd - free_q, 0);
+    over := greatest(v_tnd - free_q, 0);
   ELSE
     IF st.allowance_eligible THEN covered := least(v_tnd, greatest(15000 - st.allowance_used_tnd, 0)); END IF;
-    over := round((v_tnd - covered) / tnd_rate, 2);
+    over := round(v_tnd - covered, 3);
     UPDATE public.store_plan_state SET allowance_used_tnd = allowance_used_tnd + covered, updated_at = now() WHERE store_id = NEW.store_id;
   END IF;
   INSERT INTO public.store_plan_usage (order_id, store_id, plan_code, cycle_start, value_usd, value_tnd, rate, allowance_tnd, overage_usd, commission_usd, commission_status)
-  VALUES (NEW.id, NEW.store_id, st.plan_code, cur, v_usd, v_tnd, tnd_rate, covered, over, round(over * 0.003, 2),
-          CASE WHEN round(over * 0.003, 2) > 0 THEN 'unpaid' ELSE 'none' END)
+  VALUES (NEW.id, NEW.store_id, st.plan_code, cur, v_usd, v_tnd, tnd_rate, covered, over, round(over * 0.003, 3),
+          CASE WHEN round(over * 0.003, 3) > 0 THEN 'unpaid' ELSE 'none' END)
   ON CONFLICT (order_id) DO NOTHING;
   PERFORM public.plan_quota_alerts(NEW.store_id);
   RETURN NEW;
@@ -175,7 +185,7 @@ BEGIN
   q := public.plan_quota_usd(st.plan_code);
   IF q IS NOT NULL THEN
     cur := public.plan_cycle_start(st.cycle_anchor, now());
-    SELECT coalesce(sum(value_usd),0) + st.cycle_carry_usd INTO used FROM public.store_plan_usage WHERE store_id = p_store AND cycle_start = cur;
+    SELECT coalesce(sum(value_tnd),0) + st.cycle_carry_usd INTO used FROM public.store_plan_usage WHERE store_id = p_store AND cycle_start = cur;
     pct := used / q * 100; scope := st.plan_code || ':' || to_char(cur AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISS');
   ELSIF st.allowance_eligible THEN
     pct := st.allowance_used_tnd / 15000 * 100; scope := 'allowance';
@@ -239,7 +249,7 @@ BEGIN
   q := public.plan_quota_usd(st.plan_code);
   IF q IS NOT NULL THEN
     cur := public.plan_cycle_start(st.cycle_anchor, now());
-    SELECT coalesce(sum(value_usd),0) + st.cycle_carry_usd INTO used FROM public.store_plan_usage WHERE store_id = p_store AND cycle_start = cur;
+    SELECT coalesce(sum(value_tnd),0) + st.cycle_carry_usd INTO used FROM public.store_plan_usage WHERE store_id = p_store AND cycle_start = cur;
   END IF;
   RETURN jsonb_build_object(
     'plan_code', st.plan_code, 'billing_cycle', st.billing_cycle, 'pending_plan_code', st.pending_plan_code,
@@ -273,3 +283,19 @@ END $$;
 DROP TRIGGER IF EXISTS store_plan_events_notify ON public.store_plan_events;
 CREATE TRIGGER store_plan_events_notify AFTER INSERT ON public.store_plan_events
   FOR EACH ROW EXECUTE FUNCTION public.plan_event_notify();
+
+-- One-time cutover: the engine now denominates quotas, overage and commission in TND (was USD).
+-- Convert any rows written under the old USD regime to TND, once, using each row's recorded rate.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.plan_billing_migrations WHERE key = 'tnd_native_2026_12') THEN
+    UPDATE public.store_plan_usage
+       SET overage_usd = round(overage_usd * rate, 3),
+           commission_usd = round(commission_usd * rate, 3)
+     WHERE rate > 0 AND (overage_usd <> 0 OR commission_usd <> 0);
+    UPDATE public.store_plan_state
+       SET cycle_carry_usd = round(cycle_carry_usd * public.plan_usd_rate('TND'), 3)
+     WHERE cycle_carry_usd <> 0;
+    INSERT INTO public.plan_billing_migrations (key) VALUES ('tnd_native_2026_12');
+  END IF;
+END $$;
