@@ -8,10 +8,12 @@ CREATE TABLE IF NOT EXISTS public.support_developers (
   username      text NOT NULL,
   password_hash text NOT NULL,
   display_name  text,
+  role          text NOT NULL DEFAULT 'developer', -- 'developer' | 'admin' (scoped to /support/v1 only)
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS support_developers_username_key ON public.support_developers (lower(username));
+ALTER TABLE public.support_developers ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'developer';
 
 CREATE TABLE IF NOT EXISTS public.support_tickets (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),

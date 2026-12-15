@@ -33,7 +33,7 @@ const actorLabel = (a) => `${a.kind}:${a.id}`;
 function signDevToken(dev) {
   const now = Math.floor(Date.now() / 1000);
   return jwt.sign(
-    { sub: dev.id, support_dev: dev.id, email: dev.username, name: dev.display_name || dev.username, role: 'support_developer', iat: now, exp: now + DEV_TOKEN_TTL },
+    { sub: dev.id, support_dev: dev.id, email: dev.username, name: dev.display_name || dev.username, role: 'support_developer', support_role: dev.role || 'developer', iat: now, exp: now + DEV_TOKEN_TTL },
     config.jwtSecret,
   );
 }
@@ -89,9 +89,10 @@ export function createSupportRouter(db = { q, one, tx }) {
     try { claims = verifyToken(token); } catch { throw unauthorized('Session expired'); }
 
     if (claims.support_dev) {
-      const dev = await db.one('SELECT id, username, display_name FROM public.support_developers WHERE id = $1', [claims.support_dev]);
+      // Role is read live from the row (not the token) so a changed/revoked role takes effect.
+      const dev = await db.one('SELECT id, username, display_name, role FROM public.support_developers WHERE id = $1', [claims.support_dev]);
       if (!dev) throw unauthorized('Account no longer exists');
-      return { kind: 'developer', id: dev.id, name: dev.display_name || dev.username };
+      return { kind: dev.role === 'admin' ? 'admin' : 'developer', id: dev.id, name: dev.display_name || dev.username };
     }
     if (claims.sub) {
       const role = await db.one('SELECT role FROM public.admin_roles WHERE user_id = $1 LIMIT 1', [claims.sub]);
@@ -110,17 +111,18 @@ export function createSupportRouter(db = { q, one, tx }) {
     const username = clip(req.body?.username, 120)?.trim();
     const password = String(req.body?.password ?? '');
     if (!username || !password) throw badRequest('Username and password are required');
-    const dev = await db.one('SELECT id, username, display_name, password_hash FROM public.support_developers WHERE lower(username) = lower($1)', [username]);
+    const dev = await db.one('SELECT id, username, display_name, password_hash, role FROM public.support_developers WHERE lower(username) = lower($1)', [username]);
     const ok = dev?.password_hash && (await bcrypt.compare(password, dev.password_hash));
     if (!ok) throw unauthorized('Wrong username or password');
-    res.json({ token: signDevToken(dev), user: { role: 'developer', id: dev.id, name: dev.display_name || dev.username } });
+    const kind = dev.role === 'admin' ? 'admin' : 'developer';
+    res.json({ token: signDevToken(dev), user: { role: kind, id: dev.id, name: dev.display_name || dev.username } });
   }));
 
   router.get('/me', requireActor, (req, res) => res.json({ role: req.actor.kind, id: req.actor.id, name: req.actor.name }));
 
   // ── Developer accounts (admin only) ───────────────────────────────────────────
   router.get('/developers', requireActor, requireAdmin, asyncHandler(async (_req, res) => {
-    res.json(await db.q('SELECT id, username, display_name, created_at FROM public.support_developers ORDER BY created_at'));
+    res.json(await db.q('SELECT id, username, display_name, role, created_at FROM public.support_developers ORDER BY created_at'));
   }));
 
   router.post('/developers', requireActor, requireAdmin, asyncHandler(async (req, res) => {

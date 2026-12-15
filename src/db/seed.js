@@ -1,6 +1,26 @@
 // Startup seed: default plans + super-admin promotion. Idempotent.
 import { pool } from '../db.js';
+import bcrypt from 'bcryptjs';
 import { readFileSync } from 'node:fs';
+
+// Default ticketing-tool logins (scoped to /support/v1 only — NOT platform super-admin).
+// Inserted only if the username does not already exist, so a later password change sticks.
+// Override with SUPPORT_ADMIN_PASSWORD / SUPPORT_DEV_PASSWORD.
+const SUPPORT_SEED = [
+  { username: 'admin', role: 'admin', display: 'Admin', pw: process.env.SUPPORT_ADMIN_PASSWORD || 'AdminMed' },
+  { username: 'dev', role: 'developer', display: 'Développeur', pw: process.env.SUPPORT_DEV_PASSWORD || 'AdminDev' },
+];
+export async function seedSupportAccounts(run) {
+  for (const a of SUPPORT_SEED) {
+    const hash = await bcrypt.hash(a.pw, 10);
+    await run(
+      `INSERT INTO public.support_developers (username, password_hash, display_name, role)
+       SELECT $1,$2,$3,$4
+        WHERE NOT EXISTS (SELECT 1 FROM public.support_developers WHERE lower(username) = lower($1))`,
+      [a.username, hash, a.display, a.role],
+    );
+  }
+}
 
 const DELIVERY_PRESETS = JSON.parse(readFileSync(new URL('./deliveryPresets.json', import.meta.url), 'utf8'));
 
@@ -49,6 +69,7 @@ export async function seed(log) {
   await run(`INSERT INTO public.payment_gateway_settings (id,provider,environment)
              VALUES ('00000000-0000-0000-0000-000000000002','konnect','sandbox') ON CONFLICT (id) DO NOTHING`);
   await seedDeliveryProviders(run);
+  await seedSupportAccounts(run);
   // Promote configured admin emails (account must already exist).
   const emails = (process.env.SUPER_ADMIN_EMAILS || 'admin@e-commence.shop')
     .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);

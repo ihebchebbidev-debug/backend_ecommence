@@ -20,7 +20,7 @@ before(async () => {
   await db.exec(`
     CREATE TABLE admin_roles(user_id uuid, role text);
     CREATE TABLE profiles(id uuid PRIMARY KEY, full_name text, email text);
-    CREATE TABLE support_developers(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text NOT NULL, password_hash text NOT NULL, display_name text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now());
+    CREATE TABLE support_developers(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text NOT NULL, password_hash text NOT NULL, display_name text, role text NOT NULL DEFAULT 'developer', created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now());
     CREATE UNIQUE INDEX support_developers_username_key ON support_developers (lower(username));
     CREATE TABLE support_tickets(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), title text NOT NULL, description text DEFAULT '', type text DEFAULT 'bug', priority text DEFAULT 'medium', status text DEFAULT 'backlog', position double precision DEFAULT 0, assignee text, created_by text NOT NULL, created_by_name text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(), closed_at timestamptz);
     CREATE TABLE support_comments(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), ticket_id uuid NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE, body text DEFAULT '', author text NOT NULL, author_name text, created_at timestamptz DEFAULT now());
@@ -72,6 +72,18 @@ describe('support ticketing API', () => {
     assert.equal((await call('POST', '/developers', token, { username: 'dev2', password: 'longpassword2' })).status, 403);
     // Wrong password is refused.
     assert.equal((await fetch(`${origin}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'dev1', password: 'nope' }) })).status, 401);
+  });
+
+  it('a support account with role=admin logs in by password with admin powers', async () => {
+    await call('POST', '/developers', adminToken, { username: 'medadmin', password: 'longpassword9', display_name: 'Med' });
+    await db.query("UPDATE support_developers SET role = 'admin' WHERE lower(username) = 'medadmin'");
+    const r = await fetch(`${origin}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'medadmin', password: 'longpassword9' }) });
+    assert.equal(r.status, 200);
+    const { token, user } = await r.json();
+    assert.equal(user.role, 'admin');
+    assert.equal((await (await call('GET', '/me', token)).json()).role, 'admin');
+    // Admin powers inside the ticketing tool: may list/manage developer accounts.
+    assert.equal((await call('GET', '/developers', token)).status, 200);
   });
 
   it('me reports the right role for each token', async () => {
