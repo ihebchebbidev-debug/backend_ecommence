@@ -93,6 +93,17 @@ app.get('/domain-hosts', async (req, res) => {
   } catch { res.status(503).end(); }
 });
 
+// Whether seller custom domains are actually enabled on this deployment: the edge
+// sync (deploy/custom-domains) only runs when DOMAIN_SYNC_TOKEN is configured. Public,
+// reveals no secret — just a boolean plus the A/AAAA targets the seller UI already shows,
+// so the domain panel can tell sellers the feature is off instead of failing silently.
+app.get('/domain-feature', async (_req, res) => {
+  try {
+    const { platformIps } = await import('./rpc/domains.js');
+    res.json({ enabled: !!process.env.DOMAIN_SYNC_TOKEN, ips: platformIps() });
+  } catch { res.json({ enabled: !!process.env.DOMAIN_SYNC_TOKEN, ips: [] }); }
+});
+
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
