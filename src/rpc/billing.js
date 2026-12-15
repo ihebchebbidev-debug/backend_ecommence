@@ -137,7 +137,9 @@ export default {
 
   /** credit_wallet(p_user_id, p_amount, p_description, p_reference) → void */
   async credit_wallet({ p_user_id, p_amount, p_description, p_reference }, ctx) {
-    if (!ctx.isServiceRole && ctx.userId !== p_user_id) throw forbidden('Cannot credit another user wallet');
+    // Credits are applied server-side only (after a verified top-up/payment); a client must never
+    // credit a wallet — including its own — or balances could be minted without money moving.
+    if (!ctx.isServiceRole) throw forbidden('Wallet credits are applied server-side only');
     const amount = Number(p_amount);
     if (!(amount > 0)) throw badRequest('p_amount must be positive');
     await ctx.tx(async (t) => {
@@ -162,7 +164,8 @@ export default {
 
   /** debit_wallet(p_user_id, p_amount, p_description) → boolean */
   async debit_wallet({ p_user_id, p_amount, p_description }, ctx) {
-    if (!ctx.isServiceRole && ctx.userId !== p_user_id) throw forbidden('Cannot debit another user wallet');
+    // Spending is applied server-side only (by the feature that consumes the balance), never by a client.
+    if (!ctx.isServiceRole) throw forbidden('Wallet debits are applied server-side only');
     const amount = Number(p_amount);
     if (!(amount > 0)) throw badRequest('p_amount must be positive');
     return ctx.tx(async (t) => {

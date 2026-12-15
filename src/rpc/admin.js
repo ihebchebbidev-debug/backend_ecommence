@@ -1,6 +1,13 @@
 // 3.11 Admin Functions — all require super_admin (these replace SECURITY DEFINER
 // functions that were locked down to the platform admin role via RLS).
-import { forbidden } from '../lib/errors.js';
+import { badRequest, forbidden } from '../lib/errors.js';
+
+// The permanent platform owner. Their admin role can never be changed or cleared
+// through these RPCs, and no other account may be granted the top super_admin tier.
+const MAIN_SUPER_ADMIN_EMAIL = 'douchd414@gmail.com';
+// Roles an admin may assign to another account. super_admin is reserved for the
+// seeded main owner and is intentionally not assignable here.
+const ASSIGNABLE_ADMIN_ROLES = new Set(['limited_super_admin']);
 
 async function requireSuperAdmin(ctx) {
   ctx.requireAuth();
@@ -36,6 +43,93 @@ async function resolveKeepStore(ctx, storeId) {
 }
 
 export default {
+  /**
+   * admin_set_role(p_user_id, p_role) → { user_id, email, role }
+   * Grant an admin tier to another account. Super-admin only, fully audited.
+   * The main super admin is protected and super_admin is not assignable.
+   */
+  async admin_set_role({ p_user_id, p_role }, ctx) {
+    await requireSuperAdmin(ctx);
+    const role = String(p_role || '');
+    if (!ASSIGNABLE_ADMIN_ROLES.has(role)) throw badRequest('Invalid admin role');
+    if (!p_user_id) throw badRequest('p_user_id is required');
+
+    const target = await ctx.one('SELECT id, email FROM public.profiles WHERE id = $1', [p_user_id]);
+    if (!target) throw badRequest('Profile not found');
+    if ((target.email || '').toLowerCase() === MAIN_SUPER_ADMIN_EMAIL) {
+      throw forbidden('The main super admin role cannot be changed');
+    }
+
+    return ctx.tx(async (t) => {
+      const existing = await t.one('SELECT role FROM public.admin_roles WHERE user_id = $1', [p_user_id]);
+      if (existing && existing.role === 'super_admin') throw forbidden('Cannot change a super admin role');
+      const row = await t.one(
+        `INSERT INTO public.admin_roles (user_id, email, role)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET email = EXCLUDED.email, role = EXCLUDED.role
+         RETURNING user_id, email, role`,
+        [p_user_id, target.email, role],
+      );
+      await t.q(
+        `INSERT INTO public.admin_audit_logs (action, performed_by, target_user_id, details)
+         VALUES ($1, $2, $3, $4)`,
+        ['admin_set_role', ctx.userId, p_user_id, { email: target.email, from: existing?.role || 'user', to: role }],
+      );
+      return row;
+    });
+  },
+
+  /**
+   * admin_clear_role(p_user_id) → { user_id, cleared }
+   * Revoke an admin tier. Super-admin only, audited. The main super admin and any
+   * super_admin row are protected so the platform can never be left ownerless.
+   */
+  async admin_clear_role({ p_user_id }, ctx) {
+    await requireSuperAdmin(ctx);
+    if (!p_user_id) throw badRequest('p_user_id is required');
+
+    const target = await ctx.one('SELECT id, email FROM public.profiles WHERE id = $1', [p_user_id]);
+    if (target && (target.email || '').toLowerCase() === MAIN_SUPER_ADMIN_EMAIL) {
+      throw forbidden('The main super admin role cannot be cleared');
+    }
+
+    return ctx.tx(async (t) => {
+      const existing = await t.one('SELECT role FROM public.admin_roles WHERE user_id = $1', [p_user_id]);
+      if (!existing) return { user_id: p_user_id, cleared: false };
+      if (existing.role === 'super_admin') throw forbidden('Cannot clear a super admin role');
+      await t.q('DELETE FROM public.admin_roles WHERE user_id = $1', [p_user_id]);
+      await t.q(
+        `INSERT INTO public.admin_audit_logs (action, performed_by, target_user_id, details)
+         VALUES ($1, $2, $3, $4)`,
+        ['admin_clear_role', ctx.userId, p_user_id, { email: target?.email || null, from: existing.role }],
+      );
+      return { user_id: p_user_id, cleared: true };
+    });
+  },
+
+  /**
+   * admin_clear_otp_logs(p_older_than_days) → { deleted }
+   * Delete phone-verification logs older than the given age. Super-admin only,
+   * audited. Replaces the generic REST delete so the action is logged and gated.
+   */
+  async admin_clear_otp_logs({ p_older_than_days }, ctx) {
+    await requireSuperAdmin(ctx);
+    const days = Math.max(1, Math.min(3650, Math.floor(Number(p_older_than_days) || 30)));
+    return ctx.tx(async (t) => {
+      const rows = await t.q(
+        `DELETE FROM public.otp_verification_logs
+         WHERE created_at < now() - ($1 || ' days')::interval RETURNING id`,
+        [String(days)],
+      );
+      await t.q(
+        `INSERT INTO public.admin_audit_logs (action, performed_by, details)
+         VALUES ($1, $2, $3)`,
+        ['admin_clear_otp_logs', ctx.userId, { older_than_days: days, deleted: rows.length }],
+      );
+      return { deleted: rows.length };
+    });
+  },
+
   /** admin_store_ownership_diagnostic() → diagnostic rows across every store. */
   async admin_store_ownership_diagnostic(_args, ctx) {
     await requireSuperAdmin(ctx);

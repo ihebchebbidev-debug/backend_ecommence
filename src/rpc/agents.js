@@ -213,7 +213,7 @@ export default {
         if (!/^[a-f0-9]{64}$/.test(p_values.password_hash || '')) throw badRequest('Password required');
         const max = await billing.plan_limit({p_store_id,p_limit_key:'max_team_members'},{...ctx,q:t.q,one:t.one});
         const count = await t.one('SELECT count(*)::int AS count FROM public.team_members WHERE store_id=$1',[p_store_id]);
-        if (max == null || (max > 0 && count.count >= max)) throw forbidden('Team member limit reached');
+        if (max == null || (max > 0 && count.count >= max)) throw forbidden('Team member limit reached', { code: 'team_member_limit' });
       }
       const allowed = ['name','first_name','last_name','phone','role','shift','available','status','permissions','password_hash','is_confirmation_agent'];
       const values = Object.fromEntries(Object.entries(p_values).filter(([key]) => allowed.includes(key)));
@@ -275,7 +275,7 @@ export default {
 
     const rows = await ctx.q(
       `SELECT id, order_number, client_name, client_phone, product_name, quantity, amount,
-              status, region, notes, created_at, updated_at, confirmation_status, currency
+              delivery_fee, status, region, notes, created_at, updated_at, confirmation_status, currency
        FROM public.orders
        WHERE ${conds.join(' AND ')}
        ORDER BY created_at DESC
@@ -380,7 +380,7 @@ export default {
     const params = [session.store_id];
     if (p_search) {
       params.push(`%${p_search}%`);
-      conds.push(`name ILIKE $${params.length}`);
+      conds.push(`(name ILIKE $${params.length} OR sku ILIKE $${params.length})`);
     }
     params.push(p_limit);
     const limitIdx = params.length;

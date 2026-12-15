@@ -52,6 +52,15 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth.sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_refresh_user ON auth.refresh_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_refresh_session ON auth.refresh_tokens(session_id);
 
+-- Private retry queue for account file erasure. Never exposed over REST.
+CREATE TABLE IF NOT EXISTS auth.account_erasure_files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  bucket_id text NOT NULL,
+  name text NOT NULL,
+  UNIQUE(bucket_id, name)
+);
+
 -- profiles.id references auth.users.id exactly like the live backend.
 ALTER TABLE public.profiles
   DROP CONSTRAINT IF EXISTS profiles_id_fkey;

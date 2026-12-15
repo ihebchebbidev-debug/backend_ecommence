@@ -25,10 +25,17 @@ export async function postWebhook(url, body) {
 }
 
 export async function deliverPending(q, log) {
-  const events = await q(`SELECT id, store_id, event, data, attempts FROM public.automation_events
-    WHERE delivered_at IS NULL AND attempts < $1 AND next_attempt_at <= now() ORDER BY id LIMIT 50`, [MAX_ATTEMPTS]);
+  // Claim the due events first (next try moves 15 minutes ahead, rows locked by another server are
+  // skipped), so two servers never post the same event; a crash mid-batch retries after the lease.
+  const events = await q(`UPDATE public.automation_events SET next_attempt_at = now() + interval '15 minutes'
+    WHERE id IN (SELECT id FROM public.automation_events
+      WHERE delivered_at IS NULL AND attempts < $1 AND next_attempt_at <= now() ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED)
+    RETURNING id, store_id, event, data, attempts, delivered_hooks`, [MAX_ATTEMPTS]);
+  events.sort((a, b) => Number(a.id) - Number(b.id));
   for (const ev of events) {
-    const hooks = await q('SELECT id, provider, url FROM public.store_automation_webhooks WHERE store_id=$1 AND enabled', [ev.store_id]);
+    // A destination that already received this event is not sent it again when another one failed.
+    const done = new Set(Array.isArray(ev.delivered_hooks) ? ev.delivered_hooks.map(String) : []);
+    const hooks = (await q('SELECT id, provider, url FROM public.store_automation_webhooks WHERE store_id=$1 AND enabled', [ev.store_id])).filter((h) => !done.has(String(h.id)));
     // Unpaid plan commission: customer fields never leave the platform.
     const orderId = ev.data?.order_id || ev.data?.id;
     if (orderId && (await q("SELECT 1 FROM public.store_plan_usage WHERE order_id::text=$1 AND commission_status='unpaid'", [String(orderId)])).length) {
@@ -38,12 +45,13 @@ export async function deliverPending(q, log) {
     for (const h of hooks) {
       const res = await postWebhook(h.url, { event: ev.event, store_id: ev.store_id, sent_at: new Date().toISOString(), order: ev.data });
       allOk &&= res.ok;
+      if (res.ok) done.add(String(h.id));
       await q('UPDATE public.store_automation_webhooks SET last_status=$2, last_error=$3, last_sent_at=now() WHERE id=$1',
         [h.id, res.status, res.ok ? null : (res.error || `HTTP ${res.status}`)]);
     }
     const attempts = ev.attempts + 1;
     if (allOk) await q('UPDATE public.automation_events SET delivered_at=now(), attempts=$2 WHERE id=$1', [ev.id, attempts]);
-    else await q(`UPDATE public.automation_events SET attempts=$2, next_attempt_at=now() + make_interval(secs => $3) WHERE id=$1`, [ev.id, attempts, retryDelay(attempts)]);
+    else await q(`UPDATE public.automation_events SET attempts=$2, next_attempt_at=now() + make_interval(secs => $3), delivered_hooks=$4::jsonb WHERE id=$1`, [ev.id, attempts, retryDelay(attempts), JSON.stringify([...done])]);
   }
   if (events.length) log?.debug?.('automation webhooks', { processed: events.length });
   // Keep the outbox small.

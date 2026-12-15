@@ -12,7 +12,7 @@ const FLUSH_MS = 3000;
 const MAX_BATCH = 500;
 const MAX_BUFFER = 20_000;
 const RETENTION_DAYS = Math.max(1, Number(process.env.API_LOG_RETENTION_DAYS) || 30);
-const SKIP = /^\/(health|docs|favicon|domain-allowed)(\/|$)/i;
+const SKIP = /^\/(health|docs|favicon|domain-allowed|domain-hosts)(\/|$)/i;
 
 let buffer = [];
 let timer = null;

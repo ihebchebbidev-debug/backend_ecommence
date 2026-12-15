@@ -15,6 +15,11 @@
 // writePermission: role permission (store_role_permissions key) every REST write
 // also requires, so switching a feature off for a role closes generic writes.
 // hidden: columns stripped from every REST response (credential material).
+// privilegedColumns: columns only the platform may write — a super admin (who is
+// authorized before this check) or a server RPC's direct SQL. A shop owner/admin
+// or the row's own user is refused, so verification, suspension, plan, billing,
+// moderation and credential state cannot be forged over the generic data API.
+// (protectedColumns is stricter still: not even a super admin may set those over REST.)
 
 const store = (extra = {}) => ({ scope: 'store', storeColumn: 'store_id', ...extra });
 const user = (col = 'user_id', extra = {}) => ({ scope: 'user', userColumn: col, ...extra });
@@ -53,15 +58,20 @@ export const policies = {
   ip_blacklist: store({ writePermission: 'canManageSettings' }),
   phone_blacklist: store({ writePermission: 'canManageSettings' }),
   orders: store({ writeRoles: ['owner', 'admin', 'manager', 'seller', 'support'], writePermission: 'canManageOrders', planMask: ['client_name', 'client_phone', 'client_phone2', 'address', 'notes', 'confirmation_notes'] }), // Public checkout must use validated create_public_order.
-  products: store({ publicRead: true, writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
-  product_bundles: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writePermission: 'canManageProducts' }),
-  product_options: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writePermission: 'canManageProducts' }),
+  products: store({ publicRead: true, publicHidden: ['cost', 'delivery_cost'], writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
+  product_bundles: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
+  product_options: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
   product_reviews: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, publicInsert: true, writePermission: 'canManageProducts' }),
   shipments: store({ writePermission: 'canManageOrders' }),
   store_banners: store({ publicRead: true, writePermission: 'canManageSettings' }),
   store_custom_fields: store({ publicRead: true, writePermission: 'canManageSettings' }),
+  // Builder draft/published configs: writes ONLY through the builder_* RPCs, which run
+  // validateConfig (sanitizes HTML/URLs/colours, enforces limits). Read-only over REST so a
+  // generic write can never bypass validation and push raw config live. Members read their own
+  // store; super admins read all (AdminThemes).
+  store_builder_configs: store({ writeRoles: [] }),
   store_custom_limits: admin(),
-  store_delivery_integrations: store({ writeRoles: ['owner', 'admin'], writePermission: 'canManageSettings', hidden: ['credentials_encrypted', 'credentials_iv', 'credentials_version'] }),
+  store_delivery_integrations: store({ writeRoles: ['owner', 'admin'], writePermission: 'canManageSettings', hidden: ['credentials_encrypted', 'credentials_iv', 'credentials_version'], privilegedColumns: ['credentials_encrypted', 'credentials_iv', 'credentials_version'] }),
   store_delivery_settings: store({ writeRoles: ['owner', 'admin'], writePermission: 'canManageSettings' }),
   // Store members may read their own store's overrides (live "overrides_select_own_store"); only super admins write.
   store_feature_overrides: store({ writeRoles: [] }),
@@ -75,6 +85,9 @@ export const policies = {
     writeRoles: ['owner', 'admin'],
     writePermission: 'canManagePayments',
     hidden: ['credentials_encrypted', 'credentials_iv', 'credentials_version'],
+    // Encrypted secrets are written only by the save-payment-integration function
+    // (direct SQL, service role); never settable over the generic data API.
+    privilegedColumns: ['credentials_encrypted', 'credentials_iv', 'credentials_version'],
   }),
   store_role_permissions: store({ writeRoles: ['owner'] }),
   store_sales_pages: store({ publicRead: true, writePermission: 'canManageProducts' }),
@@ -82,10 +95,13 @@ export const policies = {
   store_subscriptions: store({ writeRoles: ['owner'] }),
   store_theme: store({ publicRead: true, writePermission: 'canManageSettings' }),
   store_theme_instances: store({ publicRead: true, writePermission: 'canManageSettings' }),
+  store_theme_versions: denied(), // Published-version history: written and restored only through builder_* RPCs.
   store_upsell_offers: store({ publicRead: true, writePermission: 'canManageProducts' }),
   store_usage: store({ writeRoles: [] }),
   store_wallets: store({ writeRoles: [] }),
-  team_members: store({ writeRoles: ['owner', 'admin'], writePermission: 'canManageTeam', hidden: ['password_hash'] }),
+  // password_hash is set only by rpc/agents.js (validates the hash format and
+  // revokes the member's sessions on change); never over the generic data API.
+  team_members: store({ writeRoles: ['owner', 'admin'], writePermission: 'canManageTeam', hidden: ['password_hash'], privilegedColumns: ['password_hash'] }),
   transactions: store({ writePermission: 'canManagePayments' }),
   wallet_transactions: store({ writeRoles: [] }),
 
@@ -100,6 +116,14 @@ export const policies = {
     writeRoles: ['owner', 'admin'],
     hidden: ['internal_notes', 'quarantine_reason', 'remediation_action'],
     adminVisible: ['internal_notes', 'quarantine_reason', 'remediation_action'],
+    // store_domain is the live routing target: it is set only by the domain RPCs
+    // (after DNS + ownership proof) and cleared on disconnect, never written here.
+    protectedColumns: ['store_domain'],
+    // Suspension/quarantine state, plan & billing figures and the moderation notes
+    // are platform-managed. A super admin (AdminStores) sets them and is authorized
+    // before this check; a shop owner/admin must never flip their own store active,
+    // change its plan or clear a moderation flag over the generic data API.
+    privilegedColumns: ['status', 'deleted_at', 'plan_id', 'subscription_plan', 'total_revenue', 'internal_notes', 'quarantine_reason', 'remediation_action'],
   },
 
   // ── user-scoped ────────────────────────────────────────────────────
@@ -111,7 +135,10 @@ export const policies = {
   payments: user('user_id', { alsoStore: 'store_id' }),
   // Balances change only through billing RPCs (credit/debit with ledger), never by their owner.
   wallets: user('user_id', { writeRoles: [] }),
-  profiles: { scope: 'profile' },
+  // A user writes their own name/phone/country, but phone-verification and
+  // account-suspension state are trusted by the auth layer (is_phone_verified /
+  // is_active_user) and set only by the OTP flow and admin RPCs. Never self-writable.
+  profiles: { scope: 'profile', privilegedColumns: ['phone_verified', 'phone_verified_at', 'status', 'suspended_at', 'deleted_at'] },
 
   // ── global catalogue (read-only for everyone, admin writes) ────────
   currency_rates: catalog(),
@@ -130,7 +157,8 @@ export const policies = {
   otp_rate_limit_resets: admin(),
   payment_gateway_settings: admin({ hidden: ['api_key', 'api_secret', 'credentials_encrypted', 'credentials_iv'] }),
   phone_settings_audit: admin(),
-  phone_verification_settings: admin(),
+  // Provider secrets are write-only: admins may save them but never read them back.
+  phone_verification_settings: admin({ hidden: ['api_key', 'auth_token', 'verify_service_sid', 'access_token'] }),
   whatsapp_webhook_events: admin(),
 
   // ── never over REST ────────────────────────────────────────────────

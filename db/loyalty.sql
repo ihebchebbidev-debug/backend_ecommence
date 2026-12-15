@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS public.store_loyalty_ledger (
   coupon_code text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS store_loyalty_ledger_order ON public.store_loyalty_ledger(order_id) WHERE order_id IS NOT NULL;
+-- One earn row and at most one take-back row per order.
+DROP INDEX IF EXISTS public.store_loyalty_ledger_order;
+CREATE UNIQUE INDEX IF NOT EXISTS store_loyalty_ledger_order_reason ON public.store_loyalty_ledger(order_id, reason) WHERE order_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS store_loyalty_ledger_phone ON public.store_loyalty_ledger(store_id, phone, created_at DESC);
 
 
@@ -48,11 +50,36 @@ ALTER TABLE public.store_loyalty_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.store_loyalty_ledger ENABLE ROW LEVEL SECURITY;
 
 -- Award within the delivery transaction; no transient status can be missed by a polling worker.
+-- An order returned, cancelled or refused after delivery gives its points back (never below zero:
+-- points already spent stay spent); delivering it again restores exactly what was taken.
 CREATE OR REPLACE FUNCTION public.award_order_loyalty() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE s public.store_loyalty_settings%ROWTYPE; digits text; pts integer; inserted bigint;
+DECLARE s public.store_loyalty_settings%ROWTYPE; digits text; pts integer; inserted bigint; earned integer; have integer; back integer;
 BEGIN
-  IF NEW.deleted_at IS NOT NULL OR NEW.status IN ('cancelled','returned','rejected')
-    OR NOT (coalesce(NEW.status,'')='delivered' OR coalesce(NEW.delivery_status,'')='delivered') THEN RETURN NEW; END IF;
+  IF NEW.deleted_at IS NOT NULL THEN RETURN NEW; END IF;
+  IF NEW.status IN ('cancelled','returned','rejected') OR coalesce(NEW.delivery_status,'') IN ('cancelled','returned','rejected') THEN
+    SELECT phone, points INTO digits, earned FROM public.store_loyalty_ledger WHERE order_id=NEW.id AND reason='order_delivered';
+    IF NOT FOUND THEN RETURN NEW; END IF;
+    SELECT points INTO have FROM public.store_loyalty_accounts WHERE store_id=NEW.store_id AND phone=digits FOR UPDATE;
+    back := least(coalesce(have,0), earned);
+    INSERT INTO public.store_loyalty_ledger(store_id,phone,order_id,points,reason)
+      VALUES (NEW.store_id,digits,NEW.id,-back,'order_returned') ON CONFLICT DO NOTHING RETURNING id INTO inserted;
+    IF inserted IS NOT NULL THEN
+      UPDATE public.store_loyalty_accounts SET points=points-back, lifetime_points=greatest(0,lifetime_points-earned), updated_at=now()
+        WHERE store_id=NEW.store_id AND phone=digits;
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF NOT (coalesce(NEW.status,'')='delivered' OR coalesce(NEW.delivery_status,'')='delivered') THEN RETURN NEW; END IF;
+  -- Delivered again after a return: give back what the return took, once.
+  SELECT phone, points INTO digits, earned FROM public.store_loyalty_ledger WHERE order_id=NEW.id AND reason='order_delivered';
+  IF FOUND THEN
+    DELETE FROM public.store_loyalty_ledger WHERE order_id=NEW.id AND reason='order_returned' RETURNING points INTO back;
+    IF FOUND THEN
+      UPDATE public.store_loyalty_accounts SET points=points-back, lifetime_points=lifetime_points+earned, updated_at=now()
+        WHERE store_id=NEW.store_id AND phone=digits;
+    END IF;
+    RETURN NEW;
+  END IF;
   SELECT * INTO s FROM public.store_loyalty_settings WHERE store_id=NEW.store_id AND enabled FOR SHARE;
   IF NOT FOUND OR s.enabled_at IS NULL OR NEW.created_at < s.enabled_at THEN RETURN NEW; END IF;
   IF NEW.client_phone IS NULL OR length(NEW.client_phone)>32 OR NEW.client_phone !~ '^[0-9[:space:]()+.-]+$' THEN RETURN NEW; END IF;

@@ -39,6 +39,12 @@ export async function recordOrderExperiment(db, orderId, quote) {
       FROM public.store_experiments e
       WHERE o.id=$1 AND e.id=o.experiment_id AND e.target_type='product' AND NOT (e.product_id = ANY($2::uuid[]))`, [orderId, productIds]);
   }
+  // A test that is paused or finished when the order is placed no longer prices it (its token is refused),
+  // so an earlier capture's link to it is dropped: the order paid the original price.
+  await db.q(`DELETE FROM public.order_experiments l USING public.store_experiments e
+    WHERE l.order_id=$1 AND e.id=l.experiment_id AND e.status <> 'running'`, [orderId]);
+  await db.q(`UPDATE public.orders o SET experiment_id=NULL, experiment_variant=NULL, experiment_visitor_id=NULL
+    FROM public.store_experiments e WHERE o.id=$1 AND e.id=o.experiment_id AND e.status <> 'running'`, [orderId]);
   const hits = orderExperiments(quote);
   // No token on this attempt: keep what an earlier capture recorded (a promoted order stays attributed).
   if (!hits.length) return;

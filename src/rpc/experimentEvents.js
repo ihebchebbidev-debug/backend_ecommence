@@ -16,11 +16,16 @@ export default {
     if (isBot(String(ctx.requestHeaders?.['user-agent'] || '')) || rateLimited(ctx.requestIp)) return { recorded: false };
     const a = verifyAssignment(config.jwtSecret, p_ab_token);
     if (!a || a.visitorId !== p_visitor_id) return { recorded: false };
-    const rows = await ctx.q(`INSERT INTO public.store_experiment_events (experiment_id, variant_key, visitor_id, day, event)
+    // Same shared lock as assignment: an event cannot land while the test is being stopped.
+    return ctx.tx(async (t) => {
+    const running = await t.one(`SELECT id FROM public.store_experiments WHERE id=$1 AND store_id=$2 AND status='running' FOR SHARE`, [a.experimentId, p_store_id]);
+    if (!running) return { recorded: false };
+    const rows = await t.q(`INSERT INTO public.store_experiment_events (experiment_id, variant_key, visitor_id, day, event)
         SELECT e.id, $3, $4, (now() AT TIME ZONE 'Africa/Tunis')::date, $5 FROM public.store_experiments e
          WHERE e.id=$1 AND e.store_id=$2 AND e.status='running'
            AND EXISTS (SELECT 1 FROM public.store_experiment_variants v WHERE v.experiment_id=e.id AND v.key=$3)
         ON CONFLICT DO NOTHING RETURNING experiment_id`, [a.experimentId, p_store_id, a.key, a.visitorId, p_event]);
     return { recorded: rows.length > 0 };
+    });
   },
 };

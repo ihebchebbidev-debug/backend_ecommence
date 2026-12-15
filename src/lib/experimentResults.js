@@ -38,11 +38,12 @@ export async function computeResults(db, storeId, e, { source = null, device = n
   // Delivered money per buying visitor (revenue, and profit = amount − cost × qty − product delivery cost).
   // In a basket with other products, a product test's profit only counts the tested product's own lines
   // (their total and delivery fee, minus its cost × quantity), never the other products' money.
+  // A basket holding only the tested product on several lines keeps the order total but pays the cost of every line.
   // Page and form tests count the whole basket: every line's cost × quantity and each product's delivery cost once.
   const money = await db.q(`SELECT l.variant_key AS key, ${BUYER} AS buyer, sum(o.amount)::float8 AS revenue,
       sum(CASE WHEN $5::uuid IS NULL AND basket.lines > 0 THEN o.amount - basket.cost
-        WHEN $5::uuid IS NOT NULL AND it.others > 0 AND it.own_qty > 0
-        THEN it.own - coalesce(p.cost,0) * it.own_qty - coalesce(p.delivery_cost,0)
+        WHEN $5::uuid IS NOT NULL AND it.own_qty > 0
+        THEN CASE WHEN it.others > 0 THEN it.own ELSE o.amount END - coalesce(p.cost,0) * it.own_qty - coalesce(p.delivery_cost,0)
         ELSE o.amount - coalesce(p.cost,0) * greatest(coalesce(o.quantity,1),1) - coalesce(p.delivery_cost,0) END)::float8 AS profit
     FROM ${ORDERS} LEFT JOIN public.products p ON p.id=coalesce($5::uuid, o.product_id)
     LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE i.product_id IS DISTINCT FROM $5::uuid) AS others,

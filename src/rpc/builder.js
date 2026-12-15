@@ -5,6 +5,11 @@ import { badRequest, conflict, notFound } from '../lib/errors.js';
 const DESIGN_ROLES = ['owner', 'admin', 'manager'];
 const KEEP_VERSIONS = 20;
 
+async function lockBuilderStore(db, storeId) {
+  const store = await db.one('SELECT id FROM public.platform_stores WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [storeId]);
+  if (!store) throw notFound('Boutique introuvable');
+}
+
 async function row(db, storeId, status, lock = false) {
   return db.one(
     `SELECT configuration, updated_at, published_at FROM public.store_builder_configs WHERE store_id = $1 AND status = $2`,
@@ -15,9 +20,9 @@ async function row(db, storeId, status, lock = false) {
 async function upsert(db, storeId, status, config, userId) {
   return db.one(
     `INSERT INTO public.store_builder_configs (store_id, status, configuration, updated_at, updated_by, published_at)
-     VALUES ($1, $2, $3::jsonb, now(), $4, CASE WHEN $2 = 'published' THEN now() END)
+     VALUES ($1, $2, $3::jsonb, date_trunc('milliseconds', clock_timestamp()), $4, CASE WHEN $2 = 'published' THEN now() END)
      ON CONFLICT (store_id, status) DO UPDATE
-       SET configuration = EXCLUDED.configuration, updated_at = now(), updated_by = EXCLUDED.updated_by,
+       SET configuration = EXCLUDED.configuration, updated_at = GREATEST(EXCLUDED.updated_at, public.store_builder_configs.updated_at + interval '1 millisecond'), updated_by = EXCLUDED.updated_by,
            published_at = COALESCE(EXCLUDED.published_at, public.store_builder_configs.published_at)
      RETURNING configuration, updated_at, published_at`,
     [storeId, status, JSON.stringify(config), userId],
@@ -60,19 +65,24 @@ export default {
     const res = await ctx.q('DELETE FROM public.store_form_submissions WHERE store_id = $1 AND id = ANY($2::uuid[]) RETURNING id', [p_store_id, ids]);
     return { deleted: res.length };
   },
-  /** builder_get_draft(p_store_id) → { configuration, updated_at, published_at, has_published } */
+  /** builder_get_draft(p_store_id) → { configuration, updated_at, published_at, has_published, draft_matches_published } */
   async builder_get_draft({ p_store_id }, ctx) {
     ctx.requireAuth();
     await ctx.assertStoreAccess(p_store_id, DESIGN_ROLES);
-    const published = await row(ctx, p_store_id, 'published');
-    let draft = await row(ctx, p_store_id, 'draft');
-    if (!draft && published) draft = await upsert(ctx, p_store_id, 'draft', published.configuration, ctx.userId);
-    return {
+    return ctx.tx(async t => {
+      await lockBuilderStore(t, p_store_id);
+      const published = await row(t, p_store_id, 'published');
+      let draft = await row(t, p_store_id, 'draft');
+      if (!draft && published) draft = await upsert(t, p_store_id, 'draft', published.configuration, ctx.userId);
+      return {
       configuration: draft?.configuration ?? null,
       updated_at: draft?.updated_at ?? null,
       published_at: published?.published_at ?? null,
       has_published: !!published,
-    };
+      // True only when shoppers see exactly this draft.
+      draft_matches_published: !!published && !!draft && JSON.stringify(draft.configuration) === JSON.stringify(published.configuration),
+      };
+    });
   },
 
   /** builder_save_draft(p_store_id, p_config, p_expected_updated_at) → { updated_at } */
@@ -81,6 +91,7 @@ export default {
     await ctx.assertStoreAccess(p_store_id, DESIGN_ROLES);
     const config = validateConfig(p_config);
     return ctx.tx(async (t) => {
+      await lockBuilderStore(t, p_store_id);
       const current = await t.one(
         `SELECT updated_at FROM public.store_builder_configs WHERE store_id = $1 AND status = 'draft' FOR UPDATE`,
         [p_store_id],
@@ -99,15 +110,19 @@ export default {
   },
 
   /** builder_publish(p_store_id, p_label?) → { published_at } */
-  async builder_publish({ p_store_id, p_label }, ctx) {
+  async builder_publish({ p_store_id, p_label, p_expected_updated_at }, ctx) {
     ctx.requireAuth();
     await ctx.assertStoreAccess(p_store_id, DESIGN_ROLES);
     return ctx.tx(async (t) => {
+      await lockBuilderStore(t, p_store_id);
       const draft = await t.one(
-        `SELECT configuration FROM public.store_builder_configs WHERE store_id = $1 AND status = 'draft' FOR UPDATE`,
+        `SELECT configuration, updated_at FROM public.store_builder_configs WHERE store_id = $1 AND status = 'draft' FOR UPDATE`,
         [p_store_id],
       );
       if (!draft) throw notFound('Aucun brouillon à publier');
+      const expected = p_expected_updated_at == null ? NaN : new Date(p_expected_updated_at).getTime();
+      if (!Number.isFinite(expected) || new Date(draft.updated_at).getTime() !== expected)
+        throw conflict('Ce brouillon a été modifié ailleurs. Rechargez avant de publier.');
       const config = validateConfig(draft.configuration);
       const pub = await upsert(t, p_store_id, 'published', config, ctx.userId);
       await t.q(
@@ -134,11 +149,23 @@ export default {
     );
   },
 
-  /** builder_restore_version(p_store_id, p_version_id) → { updated_at } (into draft) */
-  async builder_restore_version({ p_store_id, p_version_id }, ctx) {
+  /** builder_restore_version(p_store_id, p_version_id, p_expected_updated_at?) → { updated_at } (into draft) */
+  async builder_restore_version({ p_store_id, p_version_id, p_expected_updated_at }, ctx) {
     ctx.requireAuth();
     await ctx.assertStoreAccess(p_store_id, DESIGN_ROLES);
     return ctx.tx(async (t) => {
+      await lockBuilderStore(t, p_store_id);
+      // A restore replaces the draft, so it is bound to the draft revision the seller last saw
+      // (older editors that send no revision keep the previous behaviour).
+      if (p_expected_updated_at !== undefined) {
+        const current = await t.one(
+          `SELECT updated_at FROM public.store_builder_configs WHERE store_id = $1 AND status = 'draft' FOR UPDATE`,
+          [p_store_id],
+        );
+        const expected = p_expected_updated_at == null ? null : new Date(p_expected_updated_at).getTime();
+        const actual = current ? new Date(current.updated_at).getTime() : null;
+        if (expected !== actual) throw conflict('Ce brouillon a été modifié ailleurs. Rechargez avant de restaurer.');
+      }
       const v = await t.one(
         `SELECT configuration FROM public.store_theme_versions WHERE id = $1 AND store_id = $2`,
         [p_version_id, p_store_id],

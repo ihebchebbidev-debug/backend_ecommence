@@ -112,19 +112,27 @@ export async function sendAutomation(a, order, shopName, settings) {
 }
 
 export async function processDueRuns(q, log) {
-  const runs = await q(`SELECT r.id, r.attempts, r.order_id, r.step_index, r.definition, a.id AS automation_id, a.name, a.channel, a.message, a.subject, a.email_to, a.webhook_url,
+  // Claim the due runs first (their next try moves 15 minutes ahead, rows locked by another server
+  // are skipped), so two servers never send the same message; a crash mid-batch retries after the lease.
+  const runs = await q(`WITH due AS (
+      UPDATE public.store_automation_runs SET send_at = now() + interval '15 minutes'
+      WHERE id IN (SELECT id FROM public.store_automation_runs
+        WHERE sent_at IS NULL AND skipped IS NULL AND send_at <= now() AND attempts < $1
+        ORDER BY send_at LIMIT 50 FOR UPDATE SKIP LOCKED)
+      RETURNING id)
+    SELECT r.id, r.attempts, r.order_id, r.step_index, r.definition, a.id AS automation_id, a.name, a.channel, a.message, a.subject, a.email_to, a.webhook_url,
       a.trigger_event, a.active, a.conditions, a.steps,
       o.client_name, o.client_phone, o.order_number, o.amount, o.delivery_fee, o.currency, o.product_name, o.quantity, o.city, o.region,
       o.tracking_number, o.status, o.deleted_at, o.payment_provider,
       (SELECT c.email FROM public.clients c WHERE c.id = o.client_id) AS client_email,
       (SELECT count(*)::int FROM public.orders p WHERE p.store_id = o.store_id AND p.client_phone = o.client_phone AND p.id <> o.id AND p.created_at < o.created_at AND p.deleted_at IS NULL) AS previous_orders,
       s.store_name AS shop_name
-    FROM public.store_automation_runs r
+    FROM due
+    JOIN public.store_automation_runs r ON r.id = due.id
     JOIN public.store_automations a ON a.id = r.automation_id
     LEFT JOIN public.orders o ON o.id = r.order_id
     LEFT JOIN public.platform_stores s ON s.id = r.store_id
-    WHERE r.sent_at IS NULL AND r.skipped IS NULL AND r.send_at <= now() AND r.attempts < $1
-    ORDER BY r.send_at LIMIT 50`, [MAX_ATTEMPTS]);
+    ORDER BY r.send_at`, [MAX_ATTEMPTS]);
   if (!runs.length) return;
   const settings = await getMessagingSettings();
   for (const r of runs) {

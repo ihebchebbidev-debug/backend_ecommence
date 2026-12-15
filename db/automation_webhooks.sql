@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS public.automation_events (
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- Destinations that already received the event, so a retry only posts to the ones that failed.
+ALTER TABLE public.automation_events ADD COLUMN IF NOT EXISTS delivered_hooks jsonb NOT NULL DEFAULT '[]'::jsonb;
 GRANT ALL ON public.automation_events TO CURRENT_USER;
 GRANT USAGE, SELECT ON SEQUENCE public.automation_events_id_seq TO CURRENT_USER;
 ALTER TABLE public.automation_events ENABLE ROW LEVEL SECURITY;

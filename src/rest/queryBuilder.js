@@ -69,13 +69,19 @@ function parseValue(op, raw) {
   return raw;
 }
 
+// Operators that reveal only an exact value the caller already supplies (eq/in/is).
+// Everything else (LIKE, ranges, full-text, negation) can binary-search a value
+// the caller does not know, so it is treated as oracle-capable.
+const EXACT_OPS = new Set(['eq', 'in', 'is']);
+
 /** Build one `column.op.value` condition. Returns { sql, params }. */
-function buildCondition(column, spec, params) {
+function buildCondition(column, spec, params, refs) {
   let rest = spec;
   let negate = false;
   if (rest.startsWith('not.')) { negate = true; rest = rest.slice(4); }
   const dot = rest.indexOf('.');
   const op = dot === -1 ? 'eq' : rest.slice(0, dot);
+  if (refs) { refs.all.add(column); if (negate || !EXACT_OPS.has(op)) refs.fuzzy.add(column); }
   const raw = dot === -1 ? rest : rest.slice(dot + 1);
   const value = parseValue(op, raw);
   const col = ident(column);
@@ -107,16 +113,16 @@ function buildCondition(column, spec, params) {
 }
 
 /** Parse `or=(a.eq.1,b.is.null)` / `and=(...)`. */
-function buildLogical(kind, spec, params) {
+function buildLogical(kind, spec, params, refs) {
   const inner = spec.replace(/^\(/, '').replace(/\)$/, '');
   const parts = splitTop(inner, ',').map((p) => p.trim()).filter(Boolean);
   const conds = parts.map((p) => {
     if (p.startsWith('or(') || p.startsWith('and(')) {
       const k = p.startsWith('or(') ? 'or' : 'and';
-      return `(${buildLogical(k, p.slice(k.length), params)})`;
+      return `(${buildLogical(k, p.slice(k.length), params, refs)})`;
     }
     const dot = p.indexOf('.');
-    return buildCondition(p.slice(0, dot), p.slice(dot + 1), params);
+    return buildCondition(p.slice(0, dot), p.slice(dot + 1), params, refs);
   });
   return conds.join(kind === 'or' ? ' OR ' : ' AND ');
 }
@@ -126,13 +132,18 @@ function buildLogical(kind, spec, params) {
  */
 export function buildQuery(query, { params = [], extraWhere = [] } = {}) {
   const conds = [...extraWhere];
+  // Columns referenced by filters/ordering, so the caller can be checked against
+  // masked/hidden columns before the SQL runs. `all` is every referenced column
+  // (credential columns must not be touched at all); `fuzzy` is those used with an
+  // oracle-capable operator or ordering (a binary-search leak of masked PII).
+  const refs = { all: new Set(), fuzzy: new Set() };
 
   for (const [key, rawVal] of Object.entries(query)) {
     if (RESERVED.has(key)) continue;
     const values = Array.isArray(rawVal) ? rawVal : [rawVal];
     for (const val of values) {
-      if (key === 'or' || key === 'and') conds.push(`(${buildLogical(key, val, params)})`);
-      else conds.push(buildCondition(key, String(val), params));
+      if (key === 'or' || key === 'and') conds.push(`(${buildLogical(key, val, params, refs)})`);
+      else conds.push(buildCondition(key, String(val), params, refs));
     }
   }
 
@@ -142,6 +153,7 @@ export function buildQuery(query, { params = [], extraWhere = [] } = {}) {
       .split(',')
       .map((part) => {
         const [col, ...mods] = part.trim().split('.');
+        refs.all.add(col); refs.fuzzy.add(col);
         const dir = mods.includes('desc') ? 'DESC' : 'ASC';
         const nulls = mods.includes('nullsfirst') ? ' NULLS FIRST' : mods.includes('nullslast') ? ' NULLS LAST' : '';
         return `${ident(col)} ${dir}${nulls}`;
@@ -152,6 +164,8 @@ export function buildQuery(query, { params = [], extraWhere = [] } = {}) {
   return {
     where: conds.length ? ` WHERE ${conds.join(' AND ')}` : '',
     params,
+    columns: refs.all,
+    fuzzyColumns: refs.fuzzy,
     orderBy,
     limit: query.limit != null ? Number(query.limit) : null,
     offset: query.offset != null ? Number(query.offset) : 0,

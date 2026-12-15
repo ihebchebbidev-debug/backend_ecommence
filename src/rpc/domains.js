@@ -1,5 +1,6 @@
 // Seller domains require routing records and a request-specific ownership proof.
 import dns from 'node:dns/promises';
+import crypto from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import { badRequest, forbidden } from '../lib/errors.js';
 import { checkCertificate, healthChecks } from '../lib/domainHealth.js';
@@ -99,8 +100,23 @@ async function auditVerification(t, ctx, req, storeId, result) {
     ['domain_ownership_proof_changed', ctx.userId, storeId, { request_id: req.id, domain: req.domain,
       before: old ? { txt: old.found?.txt, matches: old.ownership, expected: old.expected_proof } : null,
       after: { txt: result.found.txt, matches: result.ownership, expected: result.expected_proof } }]);
-  await t.q(`INSERT INTO public.admin_audit_logs(action, performed_by, target_store_id, details) VALUES ($1,$2,$3,$4)`,
-    ['domain_verification', ctx.userId, storeId, details]);
+  // Record a verification entry only when the outcome is new: the first check for this
+  // request, or any change in the DNS/ownership verdict (which includes the moment a
+  // domain becomes verifiable, ok flips false→true). Routine re-checks that confirm an
+  // unchanged state — the editor polling a healthy domain every minute — add no audit
+  // noise, so the trail stays one row per real transition. Compared against the last
+  // recorded verdict, so transitions are never missed across skipped identical checks.
+  const verdictSig = (d) => JSON.stringify({
+    ok: !!d?.ok, root: !!d?.root, www: !!d?.www, ownership: !!d?.ownership,
+    root_ips: [...(d?.found?.root || [])].sort(),
+    www_ips: [...(d?.found?.www || [])].sort(),
+    txt: [...(d?.found?.txt || [])].sort(),
+    proof: d?.expected_proof ?? null,
+  });
+  if (!old || verdictSig(old) !== verdictSig(result)) {
+    await t.q(`INSERT INTO public.admin_audit_logs(action, performed_by, target_store_id, details) VALUES ($1,$2,$3,$4)`,
+      ['domain_verification', ctx.userId, storeId, details]);
+  }
 }
 
 export const normalizeDomain = (v) => {
@@ -121,6 +137,44 @@ export async function claimOnce(work) {
     if (e?.code === '23505') throw badRequest('Ce domaine est déjà relié à une autre boutique');
     throw e;
   }
+}
+
+// --- Edge-server sync (deploy/custom-domains) ---------------------------------
+// The server sellers point their domains at (PLATFORM_DOMAIN_IPS) polls /domain-hosts
+// every minute to learn which names to serve and certify. It never names a shop.
+
+/** Active seller host names to serve: each linked shop domain, plus its www alias for an apex. */
+export async function activeDomainHosts(db) {
+  const rows = await db.q(
+    `SELECT DISTINCT lower(s.store_domain) AS domain
+       FROM public.platform_stores s
+       JOIN public.store_domain_requests r
+         ON r.store_id = s.id AND lower(r.domain) = lower(s.store_domain) AND r.status = 'active'
+      WHERE s.deleted_at IS NULL AND s.status = 'active'
+        AND s.store_domain IS NOT NULL AND s.store_domain <> ''`);
+  const hosts = new Set();
+  for (const { domain } of rows) {
+    const d = normalizeDomain(domain);
+    // Only names the edge server can safely place in an nginx server_name.
+    if (!validSellerDomain(d)) continue;
+    hosts.add(d);
+    if (domainShape(d).apex) hosts.add(`www.${d}`);
+  }
+  return [...hosts].sort();
+}
+
+/** Plain-text body the sync script parses: one host per line, then a verified "# ok <count>" trailer
+ *  so a truncated answer is never read as "no domains" and taken every shop offline. */
+export function domainHostsBody(hosts) {
+  return `${hosts.map((h) => `${h}\n`).join('')}# ok ${hosts.length}\n`;
+}
+
+/** Constant-time check of the shared sync token; false when the feature is unconfigured (no token set). */
+export function domainSyncTokenValid(provided, expected = process.env.DOMAIN_SYNC_TOKEN) {
+  if (!expected) return false;
+  const a = Buffer.from(String(provided ?? ''));
+  const b = Buffer.from(String(expected));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 const COLS = 'id, store_id, domain, availability, already_owned, contact_email, contact_phone, business_name, notes, status, admin_note, created_at, updated_at';

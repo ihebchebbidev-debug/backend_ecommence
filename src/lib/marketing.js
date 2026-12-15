@@ -69,15 +69,28 @@ export const unsubscribeUrl = (recipientId) => `${config.publicUrl}/email-unsubs
 
 /** Sends a batch of pending campaign emails through each shop's own SMTP. */
 export async function processCampaigns(q, log, batch = 40) {
-  const rows = await q(`SELECT r.id, r.email, r.name, r.attempts, r.campaign_id, c.subject, c.preheader, c.accent, c.blocks, s.store_name,
+  // Claim the batch first (a 15-minute lease; rows locked by another server are skipped), so two
+  // servers never email the same person; a crash mid-batch retries once the lease runs out.
+  const rows = await q(`WITH due AS (
+      UPDATE public.store_email_recipients SET claimed_until = now() + interval '15 minutes'
+      WHERE id IN (SELECT r.id FROM public.store_email_recipients r
+        JOIN public.store_email_campaigns c ON c.id = r.campaign_id AND c.status = 'sending'
+        WHERE r.sent_at IS NULL AND r.attempts < $1 AND (r.claimed_until IS NULL OR r.claimed_until <= now())
+        ORDER BY r.attempts, r.id LIMIT $2 FOR UPDATE OF r SKIP LOCKED)
+      RETURNING id)
+    SELECT r.id, r.email, r.name, r.attempts, r.campaign_id, c.subject, c.preheader, c.accent, c.blocks, s.store_name,
       es.smtp_host, es.smtp_port, es.smtp_secure, es.smtp_user, es.smtp_pass, es.from_email, es.from_name,
       EXISTS (SELECT 1 FROM public.store_email_unsubscribes u WHERE u.store_id = r.store_id AND u.email = r.email) AS unsubscribed
-    FROM public.store_email_recipients r
-    JOIN public.store_email_campaigns c ON c.id = r.campaign_id AND c.status = 'sending'
+    FROM due
+    JOIN public.store_email_recipients r ON r.id = due.id
+    JOIN public.store_email_campaigns c ON c.id = r.campaign_id
     JOIN public.platform_stores s ON s.id = r.store_id
     LEFT JOIN public.store_email_settings es ON es.store_id = r.store_id
-    WHERE r.sent_at IS NULL AND r.attempts < $1 ORDER BY r.attempts, r.id LIMIT $2`, [MAX_EMAIL_ATTEMPTS, batch]);
-  const touched = new Set();
+    ORDER BY r.attempts, r.id`, [MAX_EMAIL_ATTEMPTS, batch]);
+  // A campaign whose last email went out just before a crash has nobody left to send to: it is
+  // closed here too, otherwise it would stay on "sending" for ever.
+  const touched = new Set((await q(`SELECT c.id FROM public.store_email_campaigns c WHERE c.status = 'sending'
+    AND NOT EXISTS (SELECT 1 FROM public.store_email_recipients r WHERE r.campaign_id = c.id AND r.sent_at IS NULL AND r.attempts < $1)`, [MAX_EMAIL_ATTEMPTS])).map((c) => c.id));
   for (const r of rows) {
     touched.add(r.campaign_id);
     if (r.unsubscribed || !sellerSmtpReady(r)) {
@@ -90,7 +103,7 @@ export async function processCampaigns(q, log, batch = 40) {
       await sendSmtp(smtpOf(r), { to: r.email, subject: r.subject, html: renderEmail(args), text: renderText(args) });
       await q('UPDATE public.store_email_recipients SET sent_at=now(), attempts=attempts+1, error=NULL WHERE id=$1', [r.id]);
     } catch (e) {
-      await q('UPDATE public.store_email_recipients SET attempts=attempts+1, error=$2 WHERE id=$1', [r.id, String(e?.message || e).slice(0, 300)]);
+      await q('UPDATE public.store_email_recipients SET attempts=attempts+1, error=$2, claimed_until=NULL WHERE id=$1', [r.id, String(e?.message || e).slice(0, 300)]);
     }
   }
   for (const id of touched) {

@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS public.store_email_recipients (
   error text,
   UNIQUE (campaign_id, email)
 );
+-- Lease taken by the server sending this email, so two servers never send it twice.
+ALTER TABLE public.store_email_recipients ADD COLUMN IF NOT EXISTS claimed_until timestamptz;
 CREATE INDEX IF NOT EXISTS store_email_recipients_due ON public.store_email_recipients(campaign_id) WHERE sent_at IS NULL;
 CREATE TABLE IF NOT EXISTS public.store_email_unsubscribes (
   store_id uuid NOT NULL REFERENCES public.platform_stores(id) ON DELETE CASCADE,

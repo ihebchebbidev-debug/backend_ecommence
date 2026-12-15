@@ -11,6 +11,7 @@ import { flushApiLog } from './lib/apiLog.js';
 import { restRouter } from './rest/router.js';
 import { rpcRouter } from './rpc/index.js';
 import { authRouter } from './auth/router.js';
+import { supportRouter } from './support/router.js';
 import { storageRouter } from './storage/router.js';
 import { functionsRouter } from './functions/index.js';
 import { attachRealtime } from './realtime/server.js';
@@ -24,6 +25,7 @@ import { startPushWorker } from './lib/pushWorker.js';
 import { startExperimentWorker } from './lib/experimentWorker.js';
 import { startMessengerWorker } from './lib/messengerStore.js';
 import { checkUnsubscribeToken } from './lib/marketing.js';
+import { startAccountErasureWorker } from './lib/accountErasure.js';
 
 const log = createLogger('server');
 
@@ -53,6 +55,9 @@ app.options('*', cors({ origin: true, credentials: true, maxAge: 86400 }));
 // Raw body for signature-verified webhooks, JSON everywhere else.
 app.use('/functions/v1/whatsapp-webhook', express.raw({ type: '*/*', limit: '2mb' }));
 app.use('/functions/v1/messenger-webhook', express.raw({ type: '*/*', limit: '2mb' }));
+// Ticketing screenshots arrive as base64 in the JSON body: allow a larger payload on that
+// path only (parsed here first; the global 10 MB parser then skips the already-read body).
+app.use('/support/v1', express.json({ limit: '48mb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.text({ type: 'text/plain' }));
@@ -72,6 +77,20 @@ app.get('/domain-allowed', async (req, res) => {
     const slug = await domainsRpc.store_slug_for_domain({ p_domain: String(req.query.domain || '') }, { q: (sql, p) => pool.query(sql, p).then((r) => r.rows) });
     res.status(slug ? 200 : 404).end();
   } catch { res.status(404).end(); }
+});
+
+// The edge server (deploy/custom-domains) asks every minute which seller domains to serve and
+// certify. Shared-secret only; the answer lists host names and never reveals which shop owns one.
+// 404 when the feature is unconfigured (no DOMAIN_SYNC_TOKEN), 401 on a wrong token.
+app.get('/domain-hosts', async (req, res) => {
+  const { activeDomainHosts, domainHostsBody, domainSyncTokenValid } = await import('./rpc/domains.js');
+  if (!domainSyncTokenValid(req.get('x-domain-sync-token'))) {
+    return res.status(process.env.DOMAIN_SYNC_TOKEN ? 401 : 404).end();
+  }
+  try {
+    const hosts = await activeDomainHosts({ q: (sql, p) => pool.query(sql, p).then((r) => r.rows) });
+    res.type('text/plain').send(domainHostsBody(hosts));
+  } catch { res.status(503).end(); }
 });
 
 app.get('/health', async (_req, res) => {
@@ -115,6 +134,7 @@ app.all('/email-unsubscribe', async (req, res) => {
 });
 
 app.use('/auth/v1', authRouter);
+app.use('/support/v1', supportRouter);
 app.use('/rest/v1/rpc', rejectBadJwt, rpcRouter);
 app.use('/rest/v1', rejectBadJwt, restRouter);
 app.use('/storage/v1', storageRouter);
@@ -180,6 +200,7 @@ if (isMain) {
   startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
   startMessengerWorker(log);
+  startAccountErasureWorker(log);
   server.listen(config.port, () => {
     log.info('listening', { url: `http://localhost:${config.port}`, env: config.env, autoSchema: config.autoSchema });
   });

@@ -82,7 +82,9 @@ function cleanSection(sec, where) {
   const blocks = Array.isArray(sec.blocks) ? sec.blocks : [];
   if (blocks.length > LIMITS.maxBlocksPerSection) throw badRequest(`Trop d'éléments dans ${sec.type}`);
   return cleanCodeSection({
-    id: String(sec.id || '').slice(0, 64) || Math.random().toString(36).slice(2, 10),
+    // Section ids are interpolated into CSS selectors ([data-section-id="…"]) in the renderer,
+    // so keep them to a safe charset — never arbitrary selector text.
+    id: String(sec.id || '').replace(/[^\w-]/g, '').slice(0, 64) || Math.random().toString(36).slice(2, 10),
     type: sec.type,
     hidden: !!sec.hidden,
     settings: cleanAdvanced(clean(sec.type === 'custom_code'

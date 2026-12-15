@@ -118,15 +118,19 @@ export default {
     const items = cleanItems(args.p_items);
     return ctx.tx(async t => once(t, actor.storeId, key, 'order_items', async () => {
       await setActor(t, actor);
-      const order = await t.one('SELECT id, status, currency, updated_at, merchandise_subtotal, coupon_code FROM public.orders WHERE id=$1 AND store_id=$2 AND deleted_at IS NULL FOR UPDATE', [orderId, actor.storeId]);
+      const order = await t.one(`SELECT o.id, o.status, o.currency, o.updated_at, o.merchandise_subtotal, o.coupon_code, coalesce(s.released, false) AS released
+          FROM public.orders o LEFT JOIN public.order_stock_state s ON s.order_id = o.id
+          WHERE o.id=$1 AND o.store_id=$2 AND o.deleted_at IS NULL FOR UPDATE OF o`, [orderId, actor.storeId]);
       if (!order) throw badRequest('Order not found');
       if (args.p_expected_updated_at != null && new Date(order.updated_at).toISOString() !== new Date(args.p_expected_updated_at).toISOString()) throw conflict('Order changed', 'STALE_ORDER');
       if (!ITEMS_EDITABLE.includes(order.status)) throw conflict('Order can no longer change products', 'ORDER_LOCKED');
       const parcel = await t.one(`SELECT id FROM public.delivery_shipments WHERE order_id=$1 AND COALESCE(status,'') NOT IN ('cancelled','canceled','failed') LIMIT 1`, [orderId]);
       if (parcel) throw conflict('Cancel the parcel first', 'already_shipped');
       const currency = String(order.currency || await shopCurrency(t, actor.storeId)).trim().toUpperCase();
-      // Return the stock this order reserved before pricing the new basket.
-      if (order.merchandise_subtotal != null) {
+      // Return the stock this order reserved before pricing the new basket. Skip when the
+      // order no longer holds its reservation (abandoned, or already released) so stock is
+      // not credited twice — mirrors the guard in set_order_lines_manual.
+      if (order.merchandise_subtotal != null && order.status !== 'abandoned' && order.released !== true) {
         await t.q(`UPDATE public.products p SET stock = p.stock + i.qty FROM (SELECT product_id, sum(quantity)::int AS qty FROM public.order_items WHERE order_id=$1 GROUP BY product_id) i
           WHERE p.id = i.product_id AND p.stock IS NOT NULL`, [orderId]);
       }

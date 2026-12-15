@@ -12,11 +12,12 @@ import { metaSettingWritable, metaWritePredicate } from './metaWriteGuard.js';
 import { validateLandingContent } from '../lib/salesLanding.js';
 import { cleanValueDetails } from '../lib/productOptions.js';
 import { cleanQuickReplies, QUICK_REPLIES_KEY } from '../lib/messenger.js';
+import { readProjection } from './readProjection.js';
 
 export const restRouter = express.Router();
 
 /** Build the row-level restriction for a table + operation. */
-async function scopeFilter(ctx, table, policy, op, query) {
+async function scopeFilter(ctx, table, policy, op, query = {}) {
   if (table === 'store_settings' && op !== 'read') {
     const scope = await scopeFilter(ctx, '__settings_scope__', policy, op, query);
     return { ...scope, where: [...scope.where, metaWritePredicate] };
@@ -67,7 +68,7 @@ async function scopeFilter(ctx, table, policy, op, query) {
       // Anonymous storefront reads: allowed only when the query pins one store.
       if (!ctx.userId) {
         if (op === 'read' && policy.publicRead && requested)
-          return await publicScope(ctx, policy, col, requested);
+          return await publicScope(ctx, policy, col, requested, table);
         // The storefront resolves a store by its public slug (platform_stores
         // only): pin the row by slug, still requiring an active store.
         if (op === 'read' && policy.publicRead && col === 'id') {
@@ -88,7 +89,7 @@ async function scopeFilter(ctx, table, policy, op, query) {
               where: [
                 `"${policy.parent.column}" = $1`,
                 `EXISTS (SELECT 1 FROM public.${policy.parent.table} p JOIN public.platform_stores s ON s.id = p.store_id
-                   WHERE p.id = $1 AND s.status = 'active' AND s.deleted_at IS NULL)`,
+                   WHERE p.id = $1 AND p.status = 'active' AND s.status = 'active' AND s.deleted_at IS NULL)`,
               ],
               params: [parentId],
             };
@@ -135,15 +136,30 @@ async function scopeFilter(ctx, table, policy, op, query) {
   }
 }
 
-async function publicScope(_ctx, policy, col, storeId) {
+// store_settings is publicRead (the storefront reads display keys like sell_more
+// over generic REST), but an anonymous visitor must not see credential-shaped
+// keys or the seller-only fraud thresholds — reading the limits lets an attacker
+// tune order spam to stay just under them. Mirror the get_store_public_settings
+// denylist and hide the protection keys.
+const PUBLIC_SETTINGS_HIDDEN_KEYS = ['max_orders_per_phone', 'max_orders_per_ip', 'min_order_delay_hours', 'max_pending_orders'];
+const PUBLIC_SETTINGS_WHERE =
+  "key NOT ILIKE '%token%' AND key NOT ILIKE '%secret%' AND key NOT ILIKE '%password%' AND key NOT ILIKE '%api_key%'"
+  + ` AND key <> ALL('{${PUBLIC_SETTINGS_HIDDEN_KEYS.join(',')}}'::text[])`;
+
+async function publicScope(_ctx, policy, col, storeId, table) {
   if (!col) {
     return {
-      where: [`"${policy.parent.column}" IN (SELECT id FROM public.${policy.parent.table} WHERE store_id = $1)`],
+      where: [`"${policy.parent.column}" IN (SELECT p.id FROM public.${policy.parent.table} p JOIN public.platform_stores s ON s.id = p.store_id WHERE p.store_id = $1 AND p.status = 'active' AND s.status = 'active' AND s.deleted_at IS NULL)`],
       params: [storeId],
     };
   }
   return {
-    where: [`"${col}" = $1`, `EXISTS (SELECT 1 FROM public.platform_stores s WHERE s.id = $1 AND s.status = 'active' AND s.deleted_at IS NULL)`],
+    where: [
+      `"${col}" = $1`,
+      `EXISTS (SELECT 1 FROM public.platform_stores s WHERE s.id = $1 AND s.status = 'active' AND s.deleted_at IS NULL)`,
+      ...(table === 'products' ? [`"status" = 'active'`] : []),
+      ...(table === 'store_settings' ? [PUBLIC_SETTINGS_WHERE] : []),
+    ],
     params: [storeId],
   };
 }
@@ -185,16 +201,41 @@ async function maskPlanHidden(rows, policy, ctx) {
 
 async function stripHidden(rows, policy, ctx) {
   rows = await maskPlanHidden(rows, policy, ctx);
-  if (ctx.isServiceRole || !policy.hidden?.length) return rows;
+  if (ctx.isServiceRole) return rows;
   // Admin-only fields (e.g. internal notes) stay visible to super admins;
   // credential material is never returned.
   const adminSees = policy.adminVisible?.length && ctx.userId && (await ctx.isSuperAdmin()) ? policy.adminVisible : [];
-  const strip = policy.hidden.filter((c) => !adminSees.includes(c));
+  const strip = [...(policy.hidden || []).filter((c) => !adminSees.includes(c)), ...(!ctx.userId ? policy.publicHidden || [] : [])];
   return rows.map((row) => {
     const copy = { ...row };
     for (const c of strip) delete copy[c];
     return copy;
   });
+}
+
+// A column the caller cannot read (masked customer PII on unpaid-commission
+// orders, or hidden credential material) must not be usable as a filter or order
+// target either: the response nulls/strips it, but a WHERE clause on it still
+// leaks the value row-by-row (binary-search an = / LIKE oracle). Reject such
+// requests. Super admins (who see the data) and service-role callers are exempt.
+async function assertFiltersReadable(ctx, policy, built) {
+  if (ctx.isServiceRole || !built) return;
+  const all = built.columns, fuzzy = built.fuzzyColumns;
+  if (!all?.size) return;
+  const superAdmin = !!(ctx.userId && (await ctx.isSuperAdmin()));
+  const adminSees = superAdmin ? (policy.adminVisible || []) : [];
+  // Credential material: never a filter/order target in any form.
+  const neverFilter = new Set();
+  for (const c of policy.hidden || []) if (!adminSees.includes(c)) neverFilter.add(c);
+  if (!ctx.userId) for (const c of policy.publicHidden || []) neverFilter.add(c);
+  for (const c of all) if (neverFilter.has(c)) throw forbidden(`cannot filter or order by "${c}"`);
+  // Masked customer PII: exact eq/in on a value the caller already has is fine
+  // (e.g. listing a known phone's orders), but pattern/range/order probing is an
+  // oracle that recovers the hidden value, so block only those.
+  if (superAdmin || !fuzzy?.size) return;
+  const masked = new Set([...(policy.planMask || []), ...(policy.planMaskClients || [])]);
+  if (!masked.size) return;
+  for (const c of fuzzy) if (masked.has(c)) throw forbidden(`cannot pattern-match or order by "${c}"`);
 }
 
 function preferences(req) {
@@ -240,8 +281,20 @@ function respond(req, res, rows, { status = 200, total = null, offset = 0 } = {}
 async function loadEmbeds(ctx, rows, embeds, parentTable) {
   for (const embed of embeds) {
     const childPolicy = policyFor(embed.table);
-    if (!childPolicy || childPolicy.scope === 'denied') continue;
-    const { columns: requested } = parseSelect(embed.select);
+    if (!childPolicy || childPolicy.scope === 'denied') throw forbidden('Relationship is not exposed');
+    const publicRelations = { products: ['product_bundles', 'product_options', 'product_reviews', 'categories'], categories: ['products'] };
+    if (!ctx.userId && !ctx.isServiceRole && !publicRelations[parentTable]?.includes(embed.table))
+      throw forbidden('Public relationship is not exposed');
+    const { columns: requested, embeds: nested } = await readProjection(ctx, childPolicy, embed.select);
+    if (nested.length) throw badRequest('Nested relationships are not supported');
+    // Child scope is independent of the outer resource. Public joins must pin
+    // the same shop/product; authenticated joins always retain tenant scoping.
+    const stores = [...new Set(rows.map(r => r.store_id).filter(Boolean))];
+    const scopeQuery = stores.length === 1 ? { store_id: `eq.${stores[0]}` } : {};
+    if (!ctx.userId && childPolicy.parent && rows.length === 1) scopeQuery[childPolicy.parent.column] = `eq.${rows[0].id}`;
+    const scope = await scopeFilter(ctx, embed.table, childPolicy, 'read', scopeQuery);
+    const scopedWhere = scope.where.map(w => w.replace(/\$(\d+)/g, (_, n) => `$${Number(n) + 1}`));
+    const suffix = scopedWhere.length ? ` AND ${scopedWhere.join(' AND ')}` : '';
     // Masked children need their id so the unpaid-commission mask can find them.
     const childMasked = !!(childPolicy.planMask || childPolicy.planMaskClients);
     const columns = requested !== '*' && childMasked && !/(^|[\s,"])id("|\s*(,|$))/.test(requested) ? `${requested}, "id"` : requested;
@@ -254,15 +307,15 @@ async function loadEmbeds(ctx, rows, embeds, parentTable) {
 
     if (parentFkValues.length) {
       const child = await ctx.q(
-        `SELECT ${columns === '*' ? '*' : `${columns}, "id"`} FROM public.${embed.table} WHERE "id" = ANY($1::uuid[])`,
-        [parentFkValues],
+        `SELECT ${columns === '*' ? '*' : `${columns}, "id"`} FROM public.${ident(embed.table)} WHERE "id" = ANY($1::uuid[])${suffix}`,
+        [parentFkValues, ...scope.params],
       );
       const byId = new Map((await stripHidden(child, childPolicy, ctx)).map((c) => [c.id, c]));
       for (const r of rows) r[embed.alias] = byId.get(r[fkOnParent]) ?? null;
     } else if (parentIds.length) {
       const child = await ctx.q(
-        `SELECT ${columns === '*' ? '*' : `${columns}, "${fkOnChild}"`} FROM public.${embed.table} WHERE "${fkOnChild}" = ANY($1::uuid[])`,
-        [parentIds],
+        `SELECT ${columns === '*' ? '*' : `${columns}, "${fkOnChild}"`} FROM public.${ident(embed.table)} WHERE "${fkOnChild}" = ANY($1::uuid[])${suffix}`,
+        [parentIds, ...scope.params],
       );
       const grouped = new Map();
       for (const c of await stripHidden(child, childPolicy, ctx)) {
@@ -308,9 +361,10 @@ restRouter.get(
     const ctx = req.ctx;
     const scope = await scopeFilter(ctx, table, policy, 'read', req.query);
 
-    const { columns, embeds } = parseSelect(req.query.select);
+    const { columns, embeds } = await readProjection(ctx, policy, req.query.select);
     const params = [...scope.params];
     const built = buildQuery(req.query, { params, extraWhere: scope.where });
+    await assertFiltersReadable(ctx, policy, built);
 
     const range = parseRange(req.headers.range);
     const limit = built.limit ?? range?.limit ?? null;
@@ -466,8 +520,11 @@ restRouter.patch(
     await ensureColumns(table, patch);
 
     const params = [...scope.params];
-    const sets = cols.map((c) => { params.push(patch[c]); return `${ident(c)} = $${params.length}`; });
+    // Re-read keys after authorizeWrite: it may add a derived column (e.g. a pruned
+    // value_details) that was not in the original payload.
+    const sets = Object.keys(patch).map((c) => { params.push(patch[c]); return `${ident(c)} = $${params.length}`; });
     const built = buildQuery(req.query, { params, extraWhere: scope.where });
+    await assertFiltersReadable(ctx, policy, built);
     const sql = `UPDATE public.${ident(table)} SET ${sets.join(', ')}${built.where} RETURNING *`;
 
     const updated = await stripHidden(await withSelfHeal(table, patch, () => ctx.q(sql, params)), policy, ctx);
@@ -489,6 +546,7 @@ restRouter.delete(
     const scope = await scopeFilter(ctx, table, policy, 'delete', req.query);
     const params = [...scope.params];
     const built = buildQuery(req.query, { params, extraWhere: scope.where });
+    await assertFiltersReadable(ctx, policy, built);
     const sql = `DELETE FROM public.${ident(table)}${built.where} RETURNING *`;
     const deleted = await stripHidden(await ctx.q(sql, params), policy, ctx);
 
@@ -505,9 +563,52 @@ async function currentOptionValues(ctx, row, query) {
   if (!raw || !/^[0-9a-f-]{36}$/i.test(raw)) return [];
   return (await ctx.one('SELECT values FROM public.product_options WHERE id=$1', [raw]))?.values ?? [];
 }
+/** Current stored value_details of the option a PATCH targets (null when none / not identifiable). */
+async function currentOptionDetails(ctx, row, query) {
+  const raw = row?.id ?? (typeof query?.id === 'string' ? query.id.replace(/^eq\./, '') : null);
+  if (!raw || !/^[0-9a-f-]{36}$/i.test(raw)) return null;
+  return (await ctx.one('SELECT value_details FROM public.product_options WHERE id=$1', [raw]))?.value_details ?? null;
+}
+
+const detailsHavePrice = (raw) => {
+  const d = parseDetails(raw);
+  return !!(d && typeof d === 'object' && !Array.isArray(d) && Object.values(d).some((v) => v && v.price != null));
+};
+/**
+ * Enforce "only one option of a product carries prices" on the REST write path.
+ * Runs only when THIS write adds prices, so it never blocks an unrelated edit on a
+ * product whose data is already (pre-existing) inconsistent.
+ */
+async function assertSingleProductPricedOption(ctx, row, query) {
+  if (!detailsHavePrice(row.value_details)) return;
+  const optionId = row.id ?? (typeof query?.id === 'string' ? query.id.replace(/^eq\./, '') : null);
+  const idGuard = optionId && /^[0-9a-f-]{36}$/i.test(optionId) ? optionId : null;
+  let productId = row.product_id ?? null;
+  if (!productId && idGuard) productId = (await ctx.one('SELECT product_id FROM public.product_options WHERE id=$1', [idGuard]))?.product_id ?? null;
+  if (!productId) return;
+  const siblings = await ctx.q('SELECT value_details FROM public.product_options WHERE product_id=$1 AND ($2::uuid IS NULL OR id <> $2)', [productId, idGuard]);
+  if (siblings.some((o) => detailsHavePrice(o.value_details))) throw badRequest('Une seule option peut avoir ses propres prix', { code: 'OPTION_DETAILS' });
+}
 
 function hasFilter(query) {
   return Object.keys(query).some((k) => !['select', 'order', 'limit', 'offset', 'on_conflict', 'columns'].includes(k));
+}
+
+// Columns an anonymous shopper may set when leaving a product review. Everything
+// else (status, sort_order, id, timestamps, invented columns) is dropped so a
+// visitor cannot self-publish, pin a review to the top, or pollute the schema.
+const REVIEW_PUBLIC_COLS = new Set(['product_id', 'customer_name', 'rating', 'comment', 'image_url']);
+function sanitizePublicReview(row, productId) {
+  for (const k of Object.keys(row)) if (!REVIEW_PUBLIC_COLS.has(k)) delete row[k];
+  row.product_id = productId;
+  const r = Number(row.rating);
+  row.rating = Number.isFinite(r) ? Math.min(5, Math.max(1, Math.round(r))) : 5;
+  if (row.customer_name != null) row.customer_name = String(row.customer_name).slice(0, 120);
+  if (row.comment != null) row.comment = String(row.comment).slice(0, 2000);
+  if (row.image_url != null) row.image_url = String(row.image_url).slice(0, 4000);
+  // Public reviews are always held for moderation; the seller approves them.
+  row.status = 'pending';
+  row.sort_order = 0;
 }
 
 /** Extra guard for writes: the payload's store/user must belong to the caller. */
@@ -515,7 +616,28 @@ async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
   if (table === 'store_sales_pages' && row?.content != null) validateLandingContent(row.content);
   // Styled descriptions use the sales-page block format; option details are checked against the option's values.
   if (table === 'products' && row?.content_blocks != null) validateLandingContent({ blocks: row.content_blocks });
-  if (table === 'product_options' && row && 'value_details' in row) row.value_details = cleanValueDetails(parseDetails(row.value_details), row.values ?? await currentOptionValues(ctx, row, query));
+  if (table === 'product_options' && row && 'value_details' in row) {
+    // A malformed value_details JSON string parses to undefined; refuse it instead of
+    // silently clearing the option's per-value prices (parseDetails returns null, not
+    // undefined, when the client deliberately sends null to clear them).
+    const parsed = parseDetails(row.value_details);
+    if (parsed === undefined) throw badRequest('Détails des options invalides', { code: 'OPTION_DETAILS' });
+    row.value_details = cleanValueDetails(parsed, row.values ?? await currentOptionValues(ctx, row, query));
+    // "Only one option may carry prices" — the web uses the generic REST write path, so
+    // enforce it here too (mobileCatalog already does). Two separate writes that each add
+    // prices would otherwise leave the product with two priced options; checkout then
+    // prices from the first by sort order and silently drops the second's prices.
+    await assertSingleProductPricedOption(ctx, row, query);
+  } else if (table === 'product_options' && row && 'values' in row) {
+    // The value list changed but value_details was not resent: prune stored details to the
+    // surviving values so a removed value cannot keep an orphaned price — which would also
+    // make this option still read as "priced" and wrongly block pricing a sibling.
+    const current = parseDetails(await currentOptionDetails(ctx, row, query));
+    if (current && typeof current === 'object' && !Array.isArray(current)) {
+      const pruned = cleanValueDetails(current, row.values);
+      if (Object.keys(pruned).length !== Object.keys(current).length) row.value_details = pruned;
+    }
+  }
   if (table === 'store_settings' && !metaSettingWritable(row)) throw forbidden('Use the protected Meta configuration endpoint');
   // Messenger quick replies: at most 20, each {id, label, text} with text up to 1000 characters.
   if (table === 'store_settings' && row?.key === QUICK_REPLIES_KEY && 'value' in row) {
@@ -524,13 +646,63 @@ async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
     row.value = clean;
   }
   if (ctx.isServiceRole) return;
+  // Audit appends carry the actor's identity: stamp it from the authenticated
+  // session, never the client payload, so a limited admin cannot forge an entry
+  // under another admin's id/email. (Service-role RPC inserts returned above keep
+  // the identity they set.)
+  if (op === 'insert' && row && AUDIT_APPEND_TABLES.has(table)) {
+    if (table === 'audit_logs') {
+      row.admin_id = ctx.userId;
+      const actor = ctx.profile ? await ctx.profile() : null;
+      if (actor?.email) row.admin_email = actor.email; else delete row.admin_email;
+    }
+    if (table === 'admin_audit_logs') row.performed_by = ctx.userId;
+  }
   if (policy.scope === 'denied') throw forbidden(`table "${table}" is not writable over the data API`);
+  // Role grants and wallet balances change only through audited RPCs, never the
+  // generic data API — not even for a super admin, so no session can self-grant a
+  // role or credit a balance and leave no audit trail.
+  if (RPC_ONLY_WRITE_TABLES.has(table)) throw forbidden(`writes to "${table}" must go through an audited RPC`);
+  // Platform-managed columns (e.g. the live domain routing target) are set only by
+  // their RPCs' direct SQL, which never passes through here. Reject any attempt to set
+  // one over the generic data API — a super admin included — so the value cannot be
+  // forged or changed out from under the verified-activation flow.
+  if (Array.isArray(policy.protectedColumns) && row) {
+    const hit = policy.protectedColumns.find((c) => Object.prototype.hasOwnProperty.call(row, c));
+    if (hit) throw forbidden(`"${table}"."${hit}" is managed by the platform and cannot be set over the data API`);
+  }
   if (await ctx.isSuperAdmin()) return;
+  // Platform-managed columns: a super admin (authorized above) or a server RPC may
+  // set these, but a shop owner/admin or the row's own user never may. This blocks
+  // self-verifying a phone, self-reactivating a suspended account, un-quarantining
+  // or re-planning one's own store, and setting credential/password material over
+  // the generic data API — all of which other code trusts.
+  if (Array.isArray(policy.privilegedColumns) && row) {
+    const hit = policy.privilegedColumns.find((c) => Object.prototype.hasOwnProperty.call(row, c));
+    if (hit) throw forbidden(`"${table}"."${hit}" is managed by the platform and cannot be set over the data API`);
+  }
   if (op !== 'insert' && policy.ownerColumn && row && Object.prototype.hasOwnProperty.call(row, policy.ownerColumn)) throw forbidden('shop ownership cannot be changed here');
 
   if (policy.scope === 'store') {
     const col = policy.storeColumn;
-    const storeId = row?.[col] || requestedStoreId(query, col);
+    let storeId = col ? row?.[col] || requestedStoreId(query, col) : null;
+    if (!col && policy.parent) {
+      const parentId = row?.[policy.parent.column] || eqValue(query[policy.parent.column]);
+      if (!ctx.userId && !(op === 'insert' && policy.publicInsert)) throw forbidden('JWT required');
+      if (parentId) {
+        const parent = await ctx.one(`SELECT store_id, status FROM public.${ident(policy.parent.table)} WHERE id = $1`, [parentId]);
+        if (!parent) throw badRequest('Parent product unavailable');
+        storeId = parent.store_id;
+        if (!ctx.userId && policy.publicInsert) {
+          if (parent.status !== 'active') throw forbidden('Product unavailable');
+          await scopeFilter(ctx, table, policy, 'read', { [policy.parent.column]: `eq.${parentId}` });
+          const active = await ctx.one("SELECT id FROM public.platform_stores WHERE id=$1 AND status='active' AND deleted_at IS NULL", [storeId]);
+          if (!active) throw forbidden('Store unavailable');
+          if (table === 'product_reviews' && row) sanitizePublicReview(row, parentId);
+          return;
+        }
+      } else if (op === 'insert') throw badRequest(`${policy.parent.column} is required`);
+    }
 
     // Self-owned row creation (a user creating their own store). The caller is
     // not a member of a store that does not exist yet, so ownership — not
@@ -549,6 +721,7 @@ async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
       return;
     }
     if (storeId) {
+      if (!ctx.userId) throw forbidden('JWT required');
       if (!ctx.userId && policy.publicInsert) return;
       await ctx.assertStoreAccess(storeId, policy.writeRoles || null);
       await ctx.assertStorePermission(storeId, policy.writePermission);
@@ -571,5 +744,15 @@ async function authorizeWrite(ctx, table, policy, row, op, query = {}) {
 }
 
 const AUDIT_APPEND_TABLES = new Set(['audit_logs', 'admin_audit_logs']);
+
+// Tables whose writes must flow through audited RPCs rather than the generic data
+// API — closes the super-admin self-grant / self-credit path. Reads are unaffected.
+const RPC_ONLY_WRITE_TABLES = new Set([
+  'admin_roles',
+  'wallets',
+  'store_wallets',
+  'wallet_transactions',
+  'otp_verification_logs',
+]);
 
 export { scopeFilter, respond, preferences, wantsSingle, authorizeWrite, loadEmbeds };

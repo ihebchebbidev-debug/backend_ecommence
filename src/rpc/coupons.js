@@ -68,6 +68,9 @@ export default {
         LEFT JOIN LATERAL (SELECT has_coupons FROM public.plan_limits WHERE plan_id=s.plan_id OR plan=s.subscription_plan ORDER BY (plan_id=s.plan_id) DESC LIMIT 1) pl ON true WHERE s.id=$1`,[p_store_id]);
       if (!ALL_PLANS_UNLOCKED && !plan?.allowed) throw badRequest('Coupon unavailable',{code:'COUPON_INVALID'});
     }
-    return {subtotal:quote.subtotal,discount:quote.discount,offer_discount:quote.offerDiscount,offers:quote.offers,delivery:quote.delivery,total:quote.total,currency:p_currency,coupon_code:code || null};
+    // One entry per submitted line, in the same order: today's price of one unit (one bundle for
+    // bundle lines), so a saved basket can show the current price instead of the one it stored.
+    const lines=p_items.map((it)=>{ const r=quote.rows.find((x)=>x.item===it); return r ? {price:r.bundlePrice ?? r.unitPrice,count:r.count} : null; });
+    return {lines,subtotal:quote.subtotal,discount:quote.discount,offer_discount:quote.offerDiscount,offers:quote.offers,delivery:quote.delivery,total:quote.total,currency:p_currency,coupon_code:code || null};
   },
 };

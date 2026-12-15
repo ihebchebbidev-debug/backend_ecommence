@@ -64,8 +64,9 @@ export default {
       if (offer.stock != null) await t.q('UPDATE public.products SET stock=stock-1 WHERE id=$1', [offer.product_id]);
       const total = major(money(order.amount, cur) + lineMinor, cur);
       await t.q(
-        `UPDATE public.orders SET amount=$2, merchandise_subtotal=coalesce(merchandise_subtotal,0)+$3, upsell_added_at=now(), updated_at=now() WHERE id=$1`,
-        [order.id, total, major(priceMinor, cur)],
+        `UPDATE public.orders SET amount=$2, merchandise_subtotal=coalesce(merchandise_subtotal,0)+$3,
+            discount_amount=coalesce(discount_amount,0)+$4, upsell_added_at=now(), updated_at=now() WHERE id=$1`,
+        [order.id, total, major(priceMinor, cur), major(discMinor, cur)],
       );
       await t.q('UPDATE public.store_upsell_offers SET conversions=conversions+1, revenue=revenue+$2 WHERE id=$1', [offer.id, major(lineMinor, cur)]);
       return { total, added: { name: offer.product_name, price: major(lineMinor, cur) } };

@@ -413,11 +413,15 @@ export default {
     };
     if (!Array.isArray(p_items) || p_items.length === 0) throw badRequest('La commande doit contenir au moins un article');
     // Same phone rule as abandoned capture and order tracking, so every order stays reachable/trackable.
-    try { phone(client.phone); } catch { throw badRequest('Numéro de téléphone invalide', { code: 'INVALID_PHONE' }); }
+    let tel;
+    try { tel = phone(client.phone); } catch { throw badRequest('Numéro de téléphone invalide', { code: 'INVALID_PHONE' }); }
     // Bundle lines default to one bundle; legacy `quantity` there meant pieces.
     const items = p_items.map((i) => ({ ...i, bundle_count: i?.bundle_id ? (i.bundle_count ?? 1) : undefined }));
     const code = couponCode(p_coupon_code);
-    const fingerprint = createHash('sha256').update(JSON.stringify([items, code, client.phone])).digest('hex');
+    // The same number retyped another way ("22 123 456", "+21622123456") is the same order, not a
+    // conflict; orders saved before this rule carry the as-typed fingerprint and still match.
+    const print = (number) => createHash('sha256').update(JSON.stringify([items, code, number])).digest('hex');
+    const fingerprint = print(tel), typedFingerprint = print(client.phone);
     const adConsent = checkoutConsent(args.p_ad_match_consent, client.email);
 
     const BLOCKED = Symbol('blocked');
@@ -429,7 +433,7 @@ export default {
         const prior = await t.one('SELECT id, order_number, amount, status, payment_status, client_id, checkout_fingerprint FROM public.orders WHERE store_id=$1 AND checkout_request_id=$2', [p_store_id, requestId]);
         if (prior?.status === 'abandoned') { abandoned = prior; }
         else if (prior) {
-          if (prior.checkout_fingerprint !== fingerprint) throw badRequest('Checkout request reused with different content', { code: 'CHECKOUT_CONFLICT' });
+          if (prior.checkout_fingerprint !== fingerprint && prior.checkout_fingerprint !== typedFingerprint) throw badRequest('Checkout request reused with different content', { code: 'CHECKOUT_CONFLICT' });
           // A retry (e.g. after a failed card start) may correct the delivery details: keep the
           // unpaid order in step so the parcel goes where the shopper now asked.
           if (prior.status === 'pending' && prior.payment_status !== 'paid') {
