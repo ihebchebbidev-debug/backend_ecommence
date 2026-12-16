@@ -1,7 +1,12 @@
 // Delivery RPCs — spec 3.7. Never expose encrypted credential columns.
 import { syncOrderDeliveryStatus } from '../functions/_shared/delivery.js';
-import { forbidden } from '../lib/errors.js';
+import { forbidden, badRequest } from '../lib/errors.js';
 import { permission } from '../lib/commerce.js';
+
+// The only shipment statuses a seller may set (mirrors DELIVERY_STATUSES in the web
+// Delivery view, plus the initial 'pending' reservation). An arbitrary status must never
+// reach the order state machine — 'returned'/'delivered' drive order status + stock release.
+const SHIPMENT_STATUSES = new Set(['pending', 'created', 'picked_up', 'in_transit', 'delivered', 'returned', 'cancelled', 'failed']);
 
 const PROVIDER_COLUMNS = `
   dp.id AS provider_id,
@@ -150,6 +155,7 @@ export default {
     await ctx.assertStoreAccess(p_store_id, ['owner', 'admin', 'manager']);
     // Changing a shipment also changes its order, so it needs the same right as editing orders.
     await permission(ctx, p_store_id, 'canManageOrders');
+    if (!SHIPMENT_STATUSES.has(p_new_status)) throw badRequest('Invalid shipment status');
 
     const shipment = await ctx.one(
       `SELECT ds.id, ds.order_id, ds.status, ds.tracking_number, dp.code AS provider_code, sdi.test_mode

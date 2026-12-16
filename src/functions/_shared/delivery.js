@@ -169,7 +169,10 @@ export function isAllowedCarrierUrl(value) {
 
 export async function syncOrderDeliveryStatus(ctx, orderId, storeId, status) {
   // Carrier 'in_transit' is the seller's 'transit' status (its own tab and automation trigger).
-  const orderStatus = { delivered: 'delivered', returned: 'returned', in_transit: 'transit' }[status] || null;
+  // A cancelled shipment returns the order to 'confirmed' so it is no longer stranded in 'shipped'
+  // and can be re-dispatched. 'confirmed' and 'shipped' both hold stock (commerce.sql), so this is
+  // stock-neutral; only 'returned'/'cancelled order' release inventory.
+  const orderStatus = { delivered: 'delivered', returned: 'returned', in_transit: 'transit', cancelled: 'confirmed' }[status] || null;
   await ctx.q(`UPDATE public.orders SET delivery_status=$1, status=COALESCE($2,status), updated_at=now() WHERE id=$3 AND store_id=$4`, [status, orderStatus, orderId, storeId]);
 }
 

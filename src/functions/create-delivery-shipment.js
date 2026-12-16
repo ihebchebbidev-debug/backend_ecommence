@@ -108,12 +108,20 @@ export default async function createDeliveryShipment(req, res, ctx) {
     colis_fragile: form_overrides?.colis_fragile ?? false,
   };
 
+  // Reclaim an orphaned reservation first: a 'pending' row with no tracking older than 2 minutes
+  // (or a legacy row with no created_at) means an earlier dispatch crashed between this INSERT and
+  // the carrier call, and the active-shipment index would otherwise wedge the order forever. A
+  // genuinely in-flight concurrent request is <2 min old, so it is left alone (its INSERT still wins).
+  await ctx.q(`UPDATE public.delivery_shipments SET status='failed', updated_at=now()
+    WHERE order_id=$1 AND store_id=$2 AND status='pending' AND tracking_number IS NULL
+      AND (created_at IS NULL OR created_at < now() - interval '2 minutes')`, [order_id, store_id]);
+
   // Reserve before contacting the carrier: the partial unique index arbitrates concurrent requests.
   let reservation;
   try {
     reservation = await ctx.one(`INSERT INTO public.delivery_shipments
-      (store_id, order_id, provider_id, provider_code, integration_id, status, shipment_payload)
-      VALUES ($1,$2,$3,$4,$5,'pending',$6) RETURNING *`,
+      (store_id, order_id, provider_id, provider_code, integration_id, status, shipment_payload, created_at, updated_at)
+      VALUES ($1,$2,$3,$4,$5,'pending',$6, now(), now()) RETURNING *`,
       [store_id, order_id, provider.id, provider.code, integration.id, JSON.stringify(orderData)]);
   } catch (err) {
     if (err.code === '23505') return json(res, { error: 'Expédition déjà créée ou en cours. Ne renvoyez pas cette commande.', code: 'already_shipped' }, 409);
