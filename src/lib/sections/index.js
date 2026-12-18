@@ -17,12 +17,19 @@ export const LIMITS = { maxPages: 25, maxSectionsPerPage: 40, maxBlocksPerSectio
 
 const HEX = /^#[0-9a-f]{3,8}$/i;
 const URL_OK = /^(https?:\/\/|\/|#|mailto:|tel:)/i;
+// Script-executing URL schemes are never valid anywhere. URL_OK already rejects them for
+// fields whose key ends link/url/href/image/video, but that allowlist is keyed by naming
+// convention — a field consumed as a URL but named otherwise (src, poster, action, …) would
+// slip past. This guard applies to every string regardless of key name. Limited to the two
+// unambiguous script schemes so legitimate prose is never falsely rejected.
+const DANGEROUS_SCHEME = /^\s*(?:javascript|vbscript)\s*:/i;
 
 function clean(value, path) {
   if (typeof value === 'string') {
     // strip tags / scripts — rich text is plain paragraphs in v1
     let v = value.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<[^>]*>/g, '');
     if (v.length > LIMITS.maxString) v = v.slice(0, LIMITS.maxString);
+    if (DANGEROUS_SCHEME.test(v)) throw badRequest(`Contenu non autorisé: ${path}`);
     if (/(color|bg|background)$/i.test(path) && v && !HEX.test(v)) throw badRequest(`Couleur invalide: ${path}`);
     if (/(link|url|href|image|video)$/i.test(path) && v && !URL_OK.test(v)) throw badRequest(`Lien invalide: ${path}`);
     return v;

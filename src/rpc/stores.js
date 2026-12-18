@@ -12,6 +12,11 @@ function slugify(name) {
 }
 
 async function createStoreRecords(t, userId, input, storeName, slugBase) {
+  // Serialize slug allocation for this base across concurrent creations: without it the
+  // check-then-insert below is a TOCTOU race where two same-named shops both see the slug
+  // free, then the second INSERT fails the uq_platform_stores_slug index and rolls back the
+  // whole transaction (surfacing as a misleading 500). The xact lock releases on commit.
+  await t.q('SELECT pg_advisory_xact_lock(hashtext($1))', [`store_slug:${slugBase}`]);
   let slug = slugBase;
   for (let i = 0; i < 5; i += 1) {
     const clash = await t.one('SELECT 1 FROM public.platform_stores WHERE slug = $1', [slug]);
@@ -158,6 +163,10 @@ export default {
     const slugBase = slugify(storeName);
 
     return ctx.tx(async (t) => {
+      // Serialize concurrent first-store creation for this user (double-submit / retry): without
+      // the lock both calls pass the completed-onboarding check below and both create a store.
+      // Held to commit, so the second caller sees the first's committed row and returns it.
+      await t.q('SELECT pg_advisory_xact_lock(hashtext($1))', [`store_create:${userId}`]);
       const completed = await t.one(
         `SELECT s.id, s.store_name, s.slug
            FROM public.onboarding_progress op
