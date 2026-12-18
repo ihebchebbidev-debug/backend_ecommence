@@ -122,6 +122,11 @@ export default async function createPayment(req, res, ctx) {
     if (!payment) return json(res, { error: 'Failed to create payment record' }, 500);
 
     const callbackBase = (process.env.PUBLIC_FUNCTIONS_BASE_URL || process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+    // Fall back to the storefront origin when the client omits return URLs, so the
+    // provider always has a valid place to send the payer back.
+    const returnFallback = (process.env.PUBLIC_STOREFRONT_URL || process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+    const okReturn = successUrl || returnFallback;
+    const koReturn = failUrl || returnFallback;
 
     // ── Flouci ──────────────────────────────────────────────────────────────
     if (provider === 'flouci') {
@@ -135,8 +140,8 @@ export default async function createPayment(req, res, ctx) {
               amount: String(Math.round(amountTnd * 1000)), // millimes
               accept_card: true,
               session_timeout_secs: 1200,
-              success_link: `${successUrl}?payment=${payment.id}&status=success`,
-              fail_link: `${failUrl}?payment=${payment.id}&status=failed`,
+              success_link: `${okReturn}?payment=${payment.id}&status=success`,
+              fail_link: `${koReturn}?payment=${payment.id}&status=failed`,
               developer_tracking_id: payment.id,
               // orderId lets payment-callback find our row whatever Flouci posts back.
               webhook: `${callbackBase}/functions/v1/payment-callback?orderId=${payment.id}`,
