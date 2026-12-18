@@ -2,7 +2,7 @@
 // (Konnect / Flouci / Paymee verification inlined.)
 import crypto from 'node:crypto';
 import { json } from './_shared/respond.js';
-import { readPlatformKonnect } from './_shared/platformGateway.js';
+import { readPlatformKonnect, readPlatformFlouci } from './_shared/platformGateway.js';
 
 function log(event, data) {
   const safe = { event, timestamp: new Date().toISOString() };
@@ -71,11 +71,12 @@ async function verifyKonnect(payment, payload, headers, ctx) {
 
 // ── Flouci ───────────────────────────────────────────────────────────────
 async function verifyFlouci(payment, payload, headers) {
-  const appToken = process.env.FLOUCI_APP_TOKEN;
-  const appSecret = process.env.FLOUCI_APP_SECRET;
-  const baseUrl = process.env.FLOUCI_BASE_URL || 'https://developers.flouci.com';
+  // Same credentials and base URL used to start the payment (create-payment).
+  const { appToken, appSecret, base } = readPlatformFlouci();
 
-  const paymentId = payload.payment_id || payload.id || payment.provider_payment_id;
+  // Verify against the reference we saved when creating the payment; never trust the
+  // payload's id to pick which Flouci payment to check.
+  const paymentId = payment.provider_payment_id || payload.payment_id || payload.id;
   if (!paymentId) return fail('missing_payment_reference', 'no_reference');
 
   const webhookSecret = process.env.FLOUCI_WEBHOOK_SECRET;
@@ -90,7 +91,7 @@ async function verifyFlouci(payment, payload, headers) {
   if (!appToken || !appSecret) return fail('flouci_credentials_missing', 'demo');
 
   try {
-    const r = await fetch(`${baseUrl}/api/v2/verify_payment/${paymentId}`, {
+    const r = await fetch(`${base}/verify_payment/${encodeURIComponent(paymentId)}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${appToken}:${appSecret}`, 'Content-Type': 'application/json' },
     });
@@ -272,6 +273,12 @@ async function processSubscriptionPayment(ctx, payment) {
       ],
     );
   }
+
+  // Surface the payment in the seller's billing history (store_plan_events feeds plan_overview).
+  await ctx.q(
+    "INSERT INTO public.store_plan_events (store_id, kind, details) VALUES ($1,'subscription_paid',$2)",
+    [payment.store_id, JSON.stringify({ amount_tnd: Number(payment.amount_tnd), plan_code: payment.plan_code, provider: payment.provider })],
+  );
 }
 
 export default async function paymentCallback(req, res, ctx) {
@@ -289,9 +296,13 @@ export default async function paymentCallback(req, res, ctx) {
       }
     }
 
-    const callbackPaymentId = body.orderId || body.payment_id || body.order_id || null;
+    // The webhook URL carries ?orderId=<our payment id> so we can find the row whatever
+    // the provider posts in the body (e.g. Flouci posts its own payment_id, not ours).
+    const query = req.query || {};
+    const callbackPaymentId = body.orderId || body.payment_id || body.order_id || query.orderId || query.payment || null;
     const callbackPaymentRef =
-      body.payment_ref || body.paymentRef || body.id || body.transaction_id || body.reference || body.token || null;
+      body.payment_ref || body.paymentRef || body.id || body.transaction_id || body.reference || body.token
+      || query.payment_ref || query.reference || null;
 
     const callbackProvider = String(body.provider || body.provider_name || '').toLowerCase();
     if (callbackProvider === 'manual') {

@@ -3,7 +3,18 @@
 import { normalizeMode } from './storeGateways.js';
 
 export const PLATFORM_GATEWAY_SETTINGS_ID = '00000000-0000-0000-0000-000000000002';
-export const PLATFORM_SUPPORTED_PROVIDERS = ['konnect'];
+// Providers the platform can take seller-subscription payments with.
+export const PLATFORM_SUPPORTED_PROVIDERS = ['konnect', 'flouci'];
+
+// Platform (plan billing) Flouci credentials: one source for create and callback,
+// so the same keys and base URL are used to start and to verify a payment. Flouci
+// is configured only through the server environment (no per-shop or admin-UI keys).
+export function readPlatformFlouci() {
+  const appToken = process.env.FLOUCI_APP_TOKEN || '';
+  const appSecret = process.env.FLOUCI_APP_SECRET || '';
+  const root = String(process.env.FLOUCI_BASE_URL || 'https://developers.flouci.com').replace(/\/+$/, '');
+  return { provider: 'flouci', appToken, appSecret, base: `${root}/api/v2` };
+}
 
 export async function readPlatformKonnect(ctx) {
   const s = await ctx.q(
