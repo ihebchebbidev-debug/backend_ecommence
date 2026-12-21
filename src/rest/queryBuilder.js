@@ -10,6 +10,12 @@ const OPS = {
 
 const RESERVED = new Set(['select', 'order', 'limit', 'offset', 'on_conflict', 'columns']);
 
+// cs./cd. values that aren't a `{...}` array literal must be valid JSON; a bad
+// value is a client error (400), not an unhandled 500 that leaks a parse error.
+const parseJsonFilter = (raw) => {
+  try { return JSON.parse(raw); } catch { throw badRequest('invalid JSON in filter value'); }
+};
+
 const ident = (name) => {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw badRequest(`invalid identifier "${name}"`);
   return `"${name}"`;
@@ -93,10 +99,10 @@ function buildCondition(column, spec, params, refs) {
     if (value.length === 0) sql = 'FALSE';
     else { params.push(value); sql = `${col}::text = ANY($${params.length}::text[])`; }
   } else if (op === 'cs') {
-    params.push(raw.startsWith('{') ? raw : JSON.parse(raw));
+    params.push(raw.startsWith('{') ? raw : parseJsonFilter(raw));
     sql = `${col} @> $${params.length}`;
   } else if (op === 'cd') {
-    params.push(raw.startsWith('{') ? raw : JSON.parse(raw));
+    params.push(raw.startsWith('{') ? raw : parseJsonFilter(raw));
     sql = `${col} <@ $${params.length}`;
   } else if (op === 'fts' || op === 'plfts') {
     params.push(value);

@@ -228,35 +228,46 @@ export default {
       params.push(p_order_ids);
       orderFilter = `AND o.id = ANY($${params.length}::uuid[])`;
     }
+    // One grouped aggregate over the page's phone numbers, then join back by
+    // phone — replaces the former 1 (+N COUNT-per-row) round-trips.
     const rows = await ctx.q(
-      `SELECT o.id AS order_id, o.client_phone
-       FROM public.orders o
-       WHERE o.store_id = $1 ${orderFilter}`,
-      params,
-    );
-    const out = [];
-    for (const r of rows) {
-      const phone = r.client_phone;
-      const stats = await ctx.one(
-        `SELECT COUNT(*)::int AS phone_orders,
+      `WITH page AS (
+         SELECT o.id AS order_id, o.client_phone
+         FROM public.orders o
+         WHERE o.store_id = $1 ${orderFilter}
+       ),
+       agg AS (
+         SELECT client_phone,
+                COUNT(*)::int AS phone_orders,
                 COUNT(*) FILTER (WHERE status = 'confirmed')::int AS phone_confirmed,
                 COUNT(*) FILTER (WHERE status = 'delivered')::int AS phone_delivered
-         FROM public.orders WHERE store_id = $1 AND client_phone = $2 AND coalesce(status,'') <> 'abandoned'`,
-        [p_store_id, phone],
-      );
-      const phoneOrders = stats?.phone_orders ?? 0;
-      const phoneConfirmed = stats?.phone_confirmed ?? 0;
-      const phoneDelivered = stats?.phone_delivered ?? 0;
-      out.push({
+         FROM public.orders
+         WHERE store_id = $1
+           AND client_phone IN (SELECT client_phone FROM page WHERE client_phone IS NOT NULL)
+           AND coalesce(status,'') <> 'abandoned'
+         GROUP BY client_phone
+       )
+       SELECT p.order_id,
+              COALESCE(a.phone_orders, 0)    AS phone_orders,
+              COALESCE(a.phone_confirmed, 0) AS phone_confirmed,
+              COALESCE(a.phone_delivered, 0) AS phone_delivered
+       FROM page p
+       LEFT JOIN agg a USING (client_phone)`,
+      params,
+    );
+    return rows.map((r) => {
+      const phoneOrders = r.phone_orders ?? 0;
+      const phoneConfirmed = r.phone_confirmed ?? 0;
+      const phoneDelivered = r.phone_delivered ?? 0;
+      return {
         order_id: r.order_id,
         phone_orders: phoneOrders,
         phone_confirmed: phoneConfirmed,
         phone_delivered: phoneDelivered,
         confirmation_rate: phoneOrders ? phoneConfirmed / phoneOrders : 0,
         delivery_rate: phoneOrders ? phoneDelivered / phoneOrders : 0,
-      });
-    }
-    return out;
+      };
+    });
   },
 
   async get_store_orders_trust({ p_store_id, p_order_ids = null }, ctx) {
@@ -267,35 +278,47 @@ export default {
       params.push(p_order_ids);
       orderFilter = `AND o.id = ANY($${params.length}::uuid[])`;
     }
+    // One grouped aggregate over the page's phone numbers, then join back by
+    // phone — replaces the former 1 (+N COUNT-per-row) round-trips.
     const rows = await ctx.q(
-      `SELECT o.id AS order_id, o.client_phone
-       FROM public.orders o
-       WHERE o.store_id = $1 ${orderFilter}`,
-      params,
-    );
-    const out = [];
-    for (const r of rows) {
-      const phone = r.client_phone;
-      const stats = await ctx.one(
-        `SELECT COUNT(*)::int AS total_orders,
+      `WITH page AS (
+         SELECT o.id AS order_id, o.client_phone
+         FROM public.orders o
+         WHERE o.store_id = $1 ${orderFilter}
+       ),
+       agg AS (
+         SELECT client_phone,
+                COUNT(*)::int AS total_orders,
                 COUNT(*) FILTER (WHERE status = 'delivered')::int AS delivered,
                 COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected,
                 COUNT(*) FILTER (WHERE status = 'returned')::int AS returned
-         FROM public.orders WHERE store_id = $1 AND client_phone = $2 AND coalesce(status,'') <> 'abandoned'`,
-        [p_store_id, phone],
-      );
-      const total = stats?.total_orders ?? 0;
-      const delivered = stats?.delivered ?? 0;
-      out.push({
+         FROM public.orders
+         WHERE store_id = $1
+           AND client_phone IN (SELECT client_phone FROM page WHERE client_phone IS NOT NULL)
+           AND coalesce(status,'') <> 'abandoned'
+         GROUP BY client_phone
+       )
+       SELECT p.order_id,
+              COALESCE(a.total_orders, 0) AS total_orders,
+              COALESCE(a.delivered, 0)    AS delivered,
+              COALESCE(a.rejected, 0)     AS rejected,
+              COALESCE(a.returned, 0)     AS returned
+       FROM page p
+       LEFT JOIN agg a USING (client_phone)`,
+      params,
+    );
+    return rows.map((r) => {
+      const total = r.total_orders ?? 0;
+      const delivered = r.delivered ?? 0;
+      return {
         order_id: r.order_id,
         total_orders: total,
         delivered,
-        rejected: stats?.rejected ?? 0,
-        returned: stats?.returned ?? 0,
+        rejected: r.rejected ?? 0,
+        returned: r.returned ?? 0,
         score: total ? delivered / total : 0,
-      });
-    }
-    return out;
+      };
+    });
   },
 
   async get_order_secure({ p_order_id }, ctx) {

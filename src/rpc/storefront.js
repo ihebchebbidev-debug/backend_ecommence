@@ -9,35 +9,53 @@ async function assertPublicStore(ctx, storeId) {
   return !!store;
 }
 
+// Anonymous storefront reads (settings, pixels, theme) change rarely but run on
+// every visitor pageview. Cache the resolved result per store for a few seconds;
+// a theme publish / settings edit shows within PUBLIC_TTL_MS at most.
+const PUBLIC_TTL_MS = 30 * 1000;
+const publicCache = new Map();
+async function cachedPublic(key, fn) {
+  const hit = publicCache.get(key);
+  if (hit && Date.now() - hit.at < PUBLIC_TTL_MS) return hit.value;
+  const value = await fn();
+  publicCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
 export default {
   /** get_store_public_settings(p_store_id) → { key, value }[] */
   async get_store_public_settings({ p_store_id }, ctx) {
-    if (!(await assertPublicStore(ctx, p_store_id))) return [];
-    // Never expose credentials (e.g. meta_access_token) to anonymous visitors.
-    return ctx.q(
-      `SELECT key, value FROM public.store_settings
-        WHERE store_id = $1
-          AND key NOT ILIKE '%token%' AND key NOT ILIKE '%secret%'
-          AND key NOT ILIKE '%password%' AND key NOT ILIKE '%api_key%'
-        ORDER BY key`,
-      [p_store_id],
-    );
+    return cachedPublic(`settings:${p_store_id}`, async () => {
+      if (!(await assertPublicStore(ctx, p_store_id))) return [];
+      // Never expose credentials (e.g. meta_access_token) to anonymous visitors.
+      return ctx.q(
+        `SELECT key, value FROM public.store_settings
+          WHERE store_id = $1
+            AND key NOT ILIKE '%token%' AND key NOT ILIKE '%secret%'
+            AND key NOT ILIKE '%password%' AND key NOT ILIKE '%api_key%'
+          ORDER BY key`,
+        [p_store_id],
+      );
+    });
   },
 
   /** get_store_public_pixels(p_store_id) → { key, value }[] */
   async get_store_public_pixels({ p_store_id }, ctx) {
-    if (!(await assertPublicStore(ctx, p_store_id))) return [];
-    return ctx.q(
-      `SELECT key, value FROM public.store_settings
-        WHERE store_id = $1
-          AND key IN ('meta_pixel_id','tiktok_pixel_id','snapchat_pixel_id','ga4_id','gtm_container_id','pinterest_tag_id','linkedin_partner_id','cookie_banner_mode')
-        ORDER BY key`,
-      [p_store_id],
-    );
+    return cachedPublic(`pixels:${p_store_id}`, async () => {
+      if (!(await assertPublicStore(ctx, p_store_id))) return [];
+      return ctx.q(
+        `SELECT key, value FROM public.store_settings
+          WHERE store_id = $1
+            AND key IN ('meta_pixel_id','tiktok_pixel_id','snapchat_pixel_id','ga4_id','gtm_container_id','pinterest_tag_id','linkedin_partner_id','cookie_banner_mode')
+          ORDER BY key`,
+        [p_store_id],
+      );
+    });
   },
 
   /** get_store_active_theme(p_store_id) → Json theme configuration */
   async get_store_active_theme({ p_store_id }, ctx) {
+    return cachedPublic(`theme:${p_store_id}`, async () => {
     if (!(await assertPublicStore(ctx, p_store_id))) return null;
     const instance = await ctx.one(
       `SELECT ti.configuration, ti.theme_definition_id, ti.preset_id,
@@ -72,6 +90,7 @@ export default {
       tokens: { primary: legacy.primary_color, accent: legacy.secondary_color },
       logo_url: legacy.logo_url,
     };
+    });
   },
 
   /** increment_sales_page_visit(p_page_id) → void */

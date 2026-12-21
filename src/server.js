@@ -206,9 +206,13 @@ if (isMain) {
     log.fatal('database not usable, refusing to start', { message: err.message, code: err.code });
     process.exit(1);
   }
-  startAutomationWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
+  // Worker poll intervals are env-tunable; the defaults are backed off from the
+  // original 15-20s so the DB isn't woken several times a minute 24/7 (delivery
+  // still happens within one interval). Set *_WORKER_MS to tune per deployment.
+  const workerMs = (name, def) => { const n = Number(process.env[name]); return Number.isFinite(n) && n >= 1000 ? n : def; };
+  startAutomationWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log, workerMs('AUTOMATION_WORKER_MS', 30000));
   startExchangeRateWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
-  startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
+  startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log, workerMs('PUSH_WORKER_MS', 30000));
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
   startMessengerWorker(log);
   startAccountErasureWorker(log);

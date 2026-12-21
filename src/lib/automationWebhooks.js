@@ -3,6 +3,8 @@ import { processCampaigns } from './marketing.js';
 // Delivers order events to seller Zapier / Make webhooks from the automation_events outbox.
 export const WEBHOOK_HOSTS = { zapier: ['hooks.zapier.com'], make: ['hook.eu1.make.com', 'hook.eu2.make.com', 'hook.us1.make.com', 'hook.us2.make.com', 'hook.make.com', 'hook.integromat.com'] };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Only official HTTPS hook hosts are accepted, so the server never posts to arbitrary/internal addresses. */
 export function validWebhookUrl(provider, raw) {
   let u;
@@ -38,7 +40,9 @@ export async function deliverPending(q, log) {
     const hooks = (await q('SELECT id, provider, url FROM public.store_automation_webhooks WHERE store_id=$1 AND enabled', [ev.store_id])).filter((h) => !done.has(String(h.id)));
     // Unpaid plan commission: customer fields never leave the platform.
     const orderId = ev.data?.order_id || ev.data?.id;
-    if (orderId && (await q("SELECT 1 FROM public.store_plan_usage WHERE order_id::text=$1 AND commission_status='unpaid'", [String(orderId)])).length) {
+    // Match on the uuid primary key directly (no ::text cast, which defeated the
+    // PK index). A non-uuid order id can never match anyway, so skip the query.
+    if (orderId && UUID_RE.test(String(orderId)) && (await q("SELECT 1 FROM public.store_plan_usage WHERE order_id=$1 AND commission_status='unpaid'", [String(orderId)])).length) {
       ev.data = { ...ev.data, customer_name: null, customer_phone: null, customer_phone2: null, client_name: null, client_phone: null, client_phone2: null, address: null, city: null, notes: null, email: null, customer_email: null, customer_data_hidden: true };
     }
     let allOk = true;

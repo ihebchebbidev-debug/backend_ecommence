@@ -124,10 +124,12 @@ export function makeContext({ userId = null, role = 'anon', claims = null } = {}
       const role = await ctx.storeRole(storeId);
       if (!role) return false;
       if (role === 'owner') return true;
-      const row = await one(
+      // One SELECT per (store, role) per request — callers ask for several
+      // permissions on the same role (e.g. allowedTypes checks 6-7).
+      const row = await memo(`rolePerms:${storeId}:${role}`, () => one(
         'SELECT permissions FROM public.store_role_permissions WHERE store_id = $1 AND role = $2 LIMIT 1',
         [storeId, role],
-      );
+      ));
       return effectivePermission(role, row?.permissions, permission);
     },
 

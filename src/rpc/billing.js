@@ -10,6 +10,12 @@ async function requireSuperAdmin(ctx) {
 // Plans are billing-only (Essentiel/Expansion/Performance/Prestige): features and counts are never gated by plan.
 export const ALL_PLANS_UNLOCKED = true;
 
+// Exchange rates change at most daily (auto refresh ~23h; manual override is rare).
+// Cache the resolved (base→target) rate in-process for a few minutes so money-valuing
+// paths don't hit the DB on every call. Staleness is bounded by RATE_TTL_MS.
+const RATE_TTL_MS = 5 * 60 * 1000;
+const RATE_CACHE = new Map();
+
 const BOOLEAN_LIMIT_KEYS = new Set([
   'can_advanced_analytics', 'can_api_access', 'can_custom_domain', 'can_export_data',
   'can_multi_currency', 'has_ab_testing', 'has_advanced_crm', 'has_advanced_roles',
@@ -190,13 +196,18 @@ export default {
   async get_active_exchange_rate({ p_base, p_target } = {}, ctx) {
     const base = String(p_base || 'USD').toUpperCase();
     const target = String(p_target || 'TND').toUpperCase();
+    const key = `${base}:${target}`;
+    const hit = RATE_CACHE.get(key);
+    if (hit && Date.now() - hit.at < RATE_TTL_MS) return hit.rate;
     const row = await ctx.one(
       `SELECT rate FROM public.currency_rates
         WHERE is_active = true AND base_currency = $1 AND target_currency = $2 AND rate > 0
         ORDER BY (source = 'manual') DESC, updated_at DESC LIMIT 1`,
       [base, target],
     );
-    return row ? Number(row.rate) : null;
+    const rate = row ? Number(row.rate) : null;
+    RATE_CACHE.set(key, { rate, at: Date.now() });
+    return rate;
   },
 
   // ── Platform admin: shop plans, commissions and the exchange rate ──────────
@@ -208,12 +219,14 @@ export default {
       `SELECT s.id, s.store_name AS name, p.email FROM public.platform_stores s LEFT JOIN public.profiles p ON p.id = s.user_id
         WHERE ($1 = '' OR s.store_name ILIKE '%' || $1 || '%' OR p.email ILIKE '%' || $1 || '%')
         ORDER BY s.created_at DESC NULLS LAST LIMIT 100`, [search]);
-    const out = [];
-    for (const s of shops) {
-      const ov = await ctx.tx((t) => t.one('SELECT public.plan_overview($1) AS v', [s.id]));
-      out.push({ store_id: s.id, name: s.name, email: s.email, overview: ov?.v ?? null });
-    }
-    return out;
+    if (!shops.length) return [];
+    // plan_overview() for every shop in a single round-trip (was one transaction
+    // per shop — up to 100 pooled-connection checkouts against a pool of 10).
+    const ids = shops.map((s) => s.id);
+    const rows = await ctx.tx((t) => t.q(
+      'SELECT id, public.plan_overview(id) AS v FROM unnest($1::uuid[]) AS id', [ids]));
+    const byId = new Map(rows.map((r) => [r.id, r.v]));
+    return shops.map((s) => ({ store_id: s.id, name: s.name, email: s.email, overview: byId.get(s.id) ?? null }));
   },
 
   /** admin_plan_set(p_store_id, p_plan_code, p_billing_cycle) — applies immediately, including downgrades. */

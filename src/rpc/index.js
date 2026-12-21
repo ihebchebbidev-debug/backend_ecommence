@@ -42,6 +42,7 @@ import trafficRpc from './traffic.js';
 import experimentsRpc from './experiments.js';
 import experimentEventsRpc from './experimentEvents.js';
 import messengerRpc from './messenger.js';
+import analyticsRpc from './analytics.js';
 
 // Loyalty lives in loyalty.js; only the email marketing RPCs come from marketing.js.
 const emailMarketingRpc = Object.fromEntries(Object.entries(marketingRpc).filter(([k]) => k.startsWith('email_')));
@@ -80,6 +81,7 @@ export const rpcRegistry = {
   ...experimentsRpc,
   ...experimentEventsRpc,
   ...messengerRpc,
+  ...analyticsRpc,
 };
 
 export const rpcRouter = express.Router();
