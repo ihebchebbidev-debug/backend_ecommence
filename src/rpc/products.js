@@ -13,6 +13,7 @@ export default {
          SELECT o.product_id AS pid, COUNT(*) AS cnt
          FROM public.orders o
          WHERE o.store_id = $1 AND o.product_id IS NOT NULL
+           AND o.deleted_at IS NULL AND coalesce(o.status, '') <> 'abandoned'
          GROUP BY o.product_id
        )
        SELECT pr.id, pr.name, pr.price, pr.image_url, COALESCE(r.cnt, 0)::int AS order_count

@@ -299,9 +299,12 @@ async function loadEmbeds(ctx, rows, embeds, parentTable) {
     const childMasked = !!(childPolicy.planMask || childPolicy.planMaskClients);
     const columns = requested !== '*' && childMasked && !/(^|[\s,"])id("|\s*(,|$))/.test(requested) ? `${requested}, "id"` : requested;
     // Detect the join direction from information_schema-free conventions:
-    // child.<parent>_id → parent.id, otherwise parent.<child>_id → child.id
-    const fkOnChild = `${parentTable.replace(/s$/, '')}_id`;
-    const fkOnParent = `${embed.table.replace(/s$/, '')}_id`;
+    // child.<parent>_id → parent.id, otherwise parent.<child>_id → child.id.
+    // Irregular plurals need an explicit column (categories → category_id, not "categorie_id").
+    const FK_OVERRIDE = { categories: 'category_id' };
+    const singularFk = (table) => FK_OVERRIDE[table] || `${table.replace(/ies$/, 'y').replace(/s$/, '')}_id`;
+    const fkOnChild = singularFk(parentTable);
+    const fkOnParent = singularFk(embed.table);
     const parentIds = [...new Set(rows.map((r) => r.id).filter(Boolean))];
     const parentFkValues = [...new Set(rows.map((r) => r[fkOnParent]).filter(Boolean))];
 
