@@ -173,6 +173,12 @@ async function publicScope(_ctx, policy, col, storeId, table) {
       `EXISTS (SELECT 1 FROM public.platform_stores s WHERE s.id = $1 AND s.status = 'active' AND s.deleted_at IS NULL)`,
       ...(table === 'products' ? [`"status" = 'active'`] : []),
       ...(table === 'store_settings' ? [PUBLIC_SETTINGS_WHERE] : []),
+      // Anonymous reads must not expose unpublished/inactive content; mirror the
+      // storefront's own visibility filter (sales page status='active', pages and
+      // banners active=true) so drafts stay private to the authenticated seller.
+      ...(table === 'store_sales_pages' ? [`"status" = 'active'`] : []),
+      ...(table === 'store_pages' ? [`"active" = true`] : []),
+      ...(table === 'store_banners' ? [`"active" = true`] : []),
     ],
     params: [storeId],
   };
