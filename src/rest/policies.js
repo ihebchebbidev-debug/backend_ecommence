@@ -138,7 +138,12 @@ export const policies = {
   onboarding_progress: user('user_id', { alsoStore: 'store_id' }),
   onboarding_answers: user(),
   otp_verification_logs: user('user_id', { writeRoles: [] }),
-  payments: user('user_id', { alsoStore: 'store_id' }),
+  // Subscription/billing charges (seller → platform): owner-sensitive financial
+  // records written only by the server payment functions (service role) and surfaced
+  // through billing RPCs. Scope reads to the initiating user (no store-wide member
+  // read) and keep them read-only, so a non-owner member or a forged client write
+  // can neither see nor touch another's billing history. Mirrors `wallets`.
+  payments: user('user_id', { writeRoles: [] }),
   // Balances change only through billing RPCs (credit/debit with ledger), never by their owner.
   wallets: user('user_id', { writeRoles: [] }),
   // A user writes their own name/phone/country, but phone-verification and
