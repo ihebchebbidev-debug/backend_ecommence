@@ -193,8 +193,8 @@ export default async function createPayment(req, res, ctx) {
             email: profile?.email || '',
             orderId: payment.id,
             webhook: `${(process.env.PUBLIC_FUNCTIONS_BASE_URL || process.env.PUBLIC_URL || '').replace(/\/+$/, '')}/functions/v1/payment-callback`,
-            successUrl: `${successUrl}?payment=${payment.id}&status=success`,
-            failUrl: `${failUrl}?payment=${payment.id}&status=failed`,
+            successUrl: `${okReturn}?payment=${payment.id}&status=success`,
+            failUrl: `${koReturn}?payment=${payment.id}&status=failed`,
             theme: 'dark',
           }),
         });

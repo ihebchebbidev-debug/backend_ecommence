@@ -308,6 +308,8 @@ authRouter.put(
       `UPDATE auth.users SET ${sets.join(', ')}, updated_at = now() WHERE id = $${params.length} RETURNING *`,
       params,
     );
+    // Keep profiles.email in step with auth.users — billing, data-export and payment receipts read profiles.email.
+    if (email) await q('UPDATE public.profiles SET email = $2 WHERE id = $1', [user.id, String(email).toLowerCase()]);
     return res.json(publicUser(updated));
   }),
 );
