@@ -56,6 +56,10 @@ export default async function adminDeleteAuthUser(req, res, ctx) {
         [target_user_id],
       );
 
+      // Kill live sessions so already-issued refresh tokens (FK ON DELETE CASCADE) die at once;
+      // the refresh grant and sign-in now also reject a suspended account via assertUsable.
+      await ctx.q(`DELETE FROM auth.sessions WHERE user_id=$1`, [target_user_id]);
+
       await ctx.q(
         `INSERT INTO public.admin_audit_logs (action, target_user_id, performed_by, details) VALUES ($1,$2,$3,$4)`,
         ['suspend_user', target_user_id, ctx.userId, JSON.stringify({ result: 'success' })],

@@ -80,13 +80,15 @@ async function checkPassword(email, password) {
   return user;
 }
 
-/** Banned or deleted accounts cannot open a session, whatever the sign-in method. */
+/** Banned, deleted or suspended accounts cannot open a session, whatever the sign-in method. */
 async function assertUsable(user) {
   if (user.banned_until && new Date(user.banned_until) > new Date())
     throw new ApiError(403, 'User is banned', { code: 'user_banned' });
-  const profile = await one('SELECT status, deleted_at FROM public.profiles WHERE id = $1', [user.id]);
+  const profile = await one('SELECT status, suspended_at, deleted_at FROM public.profiles WHERE id = $1', [user.id]);
   if (profile?.deleted_at || profile?.status === 'deleted')
     throw new ApiError(403, 'Compte supprimé', { code: 'user_deleted' });
+  if (profile?.suspended_at || profile?.status === 'suspended')
+    throw new ApiError(403, 'Compte suspendu', { code: 'user_suspended' });
 }
 
 /** Creates the login and its profile (password sign-up and Google sign-up share this). */
@@ -249,6 +251,8 @@ authRouter.post(
       await q('UPDATE auth.refresh_tokens SET revoked = true WHERE token = $1', [token]);
       const user = await one('SELECT * FROM auth.users WHERE id = $1 AND deleted_at IS NULL', [row.user_id]);
       if (!user) throw unauthorized('User not found');
+      // A suspended/banned account must not be able to mint fresh access tokens by refreshing.
+      await assertUsable(user);
 
       const newToken = crypto.randomBytes(24).toString('base64url');
       await q(
@@ -283,15 +287,21 @@ authRouter.put(
     const { password, email, phone, data, current_password } = req.body || {};
     const sets = [];
     const params = [];
-    // Signed-in password changes must prove the current password; only a fresh session
-    // opened from a password-reset link may skip it (see /verify below).
-    if (password && current_password === undefined && !isFreshRecoverySession(req.ctx.claims)) {
+    // Changing a login credential — the password OR the email identifier (email is also the
+    // password-reset identifier, so an unguarded change enables account takeover) — must prove
+    // the current password; only a fresh session opened from a password-reset link may skip it.
+    const changesCredential = Boolean(password) || Boolean(email);
+    if (changesCredential && current_password === undefined && !isFreshRecoverySession(req.ctx.claims)) {
       throw new ApiError(400, 'Mot de passe actuel requis', { code: 'current_password_required' });
     }
-    if (password && current_password !== undefined) {
+    if (changesCredential && current_password !== undefined) {
       const row = await one('SELECT encrypted_password FROM auth.users WHERE id = $1', [user.id]);
       const ok = row?.encrypted_password && await bcrypt.compare(String(current_password), row.encrypted_password);
       if (!ok) throw new ApiError(400, 'Mot de passe actuel incorrect', { code: 'invalid_current_password' });
+    }
+    if (email) {
+      const taken = await one('SELECT 1 FROM auth.users WHERE lower(email) = $1 AND id <> $2', [String(email).toLowerCase(), user.id]);
+      if (taken) throw new ApiError(422, 'Cet e-mail est déjà utilisé', { code: 'email_exists' });
     }
     if (password) {
       if (String(password).length < 6)
