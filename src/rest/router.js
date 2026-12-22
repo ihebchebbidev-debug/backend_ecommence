@@ -234,8 +234,47 @@ async function maskPlanHidden(rows, policy, ctx) {
   });
 }
 
-async function stripHidden(rows, policy, ctx) {
+// When a store has the customer-data lock on (store_subscriptions.customer_data_locked)
+// or the caller lacks the view_customer_data permission, the secure RPCs mask customer
+// PII on orders/clients. The generic REST read/write-return path must apply the same
+// mask per row's store, or a member could read the very data the lock is meant to hide.
+async function maskLockedCustomerData(rows, policy, ctx, table) {
+  const cols = policy.planMask || policy.planMaskClients;
+  if (!cols?.length || !ctx.userId || ctx.isServiceRole || !rows.length || !table) return rows;
+  if (await ctx.isSuperAdmin()) return rows;
+  // Resolve each row's store. RETURNING * (writes/deletes) already carries store_id;
+  // a plain read may not have selected it, so look those up from the live table by id
+  // (a deleted row is covered by its RETURNING store_id, never the now-missing lookup).
+  const storeById = new Map();
+  const needLookup = [];
+  for (const r of rows) {
+    const id = r.id == null ? '' : String(r.id);
+    if (!id) continue;
+    if (r.store_id != null) storeById.set(id, String(r.store_id));
+    else needLookup.push(r.id);
+  }
+  if (needLookup.length) {
+    for (const r of await ctx.q(`SELECT id, store_id FROM public.${ident(table)} WHERE id = ANY($1::uuid[])`, [needLookup])) {
+      storeById.set(String(r.id), String(r.store_id));
+    }
+  }
+  if (!storeById.size) return rows;
+  const locked = new Set();
+  for (const storeId of new Set(storeById.values())) {
+    if (storeId && !(await ctx.canViewCustomerData(storeId))) locked.add(storeId);
+  }
+  if (!locked.size) return rows;
+  return rows.map((row) => {
+    if (!locked.has(storeById.get(String(row.id)))) return row;
+    const copy = { ...row };
+    for (const c of cols) if (c in copy) copy[c] = null;
+    return copy;
+  });
+}
+
+async function stripHidden(rows, policy, ctx, table) {
   rows = await maskPlanHidden(rows, policy, ctx);
+  rows = await maskLockedCustomerData(rows, policy, ctx, table);
   if (ctx.isServiceRole) return rows;
   // Admin-only fields (e.g. internal notes) stay visible to super admins;
   // credential material is never returned.
@@ -348,7 +387,7 @@ async function loadEmbeds(ctx, rows, embeds, parentTable) {
         `SELECT ${columns === '*' ? '*' : `${columns}, "id"`} FROM public.${ident(embed.table)} WHERE "id" = ANY($1::uuid[])${suffix}`,
         [parentFkValues, ...scope.params],
       );
-      const byId = new Map((await stripHidden(child, childPolicy, ctx)).map((c) => [c.id, c]));
+      const byId = new Map((await stripHidden(child, childPolicy, ctx, embed.table)).map((c) => [c.id, c]));
       for (const r of rows) r[embed.alias] = byId.get(r[fkOnParent]) ?? null;
     } else if (parentIds.length) {
       const child = await ctx.q(
@@ -356,7 +395,7 @@ async function loadEmbeds(ctx, rows, embeds, parentTable) {
         [parentIds, ...scope.params],
       );
       const grouped = new Map();
-      for (const c of await stripHidden(child, childPolicy, ctx)) {
+      for (const c of await stripHidden(child, childPolicy, ctx, embed.table)) {
         if (!grouped.has(c[fkOnChild])) grouped.set(c[fkOnChild], []);
         grouped.get(c[fkOnChild]).push(c);
       }
@@ -426,7 +465,7 @@ restRouter.get(
 
     let rows = await withSelfHeal(table, null, () => ctx.q(sql, params));
     if (embeds.length) rows = await loadEmbeds(ctx, rows, embeds, table);
-    rows = await stripHidden(rows, policy, ctx);
+    rows = await stripHidden(rows, policy, ctx, table);
     if (addedId && masked && !embeds.length) rows = rows.map(({ id: _id, ...rest }) => rest);
 
     return respond(req, res, rows, { total, offset });
@@ -492,7 +531,7 @@ restRouter.post(
       rows = await emulateUpsert(ctx, table, rowsIn, String(onConflict).split(','), prefs.resolution, policy);
     }
 
-    const inserted = await stripHidden(rows, policy, ctx);
+    const inserted = await stripHidden(rows, policy, ctx, table);
     if (!prefs.representation) return res.status(201).set('Content-Range', '*/*').send('');
     return respond(req, res, inserted, { status: 201 });
   }),
@@ -565,7 +604,7 @@ restRouter.patch(
     await assertFiltersReadable(ctx, policy, built);
     const sql = `UPDATE public.${ident(table)} SET ${sets.join(', ')}${built.where} RETURNING *`;
 
-    const updated = await stripHidden(await withSelfHeal(table, patch, () => ctx.q(sql, params)), policy, ctx);
+    const updated = await stripHidden(await withSelfHeal(table, patch, () => ctx.q(sql, params)), policy, ctx, table);
     const prefs = preferences(req);
     if (!prefs.representation) return res.status(204).set('Content-Range', '*/*').send('');
     return respond(req, res, updated, { status: 200 });
@@ -586,7 +625,7 @@ restRouter.delete(
     const built = buildQuery(req.query, { params, extraWhere: scope.where });
     await assertFiltersReadable(ctx, policy, built);
     const sql = `DELETE FROM public.${ident(table)}${built.where} RETURNING *`;
-    const deleted = await stripHidden(await ctx.q(sql, params), policy, ctx);
+    const deleted = await stripHidden(await ctx.q(sql, params), policy, ctx, table);
 
     const prefs = preferences(req);
     if (!prefs.representation) return res.status(204).set('Content-Range', '*/*').send('');
