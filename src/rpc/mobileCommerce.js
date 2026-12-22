@@ -140,13 +140,13 @@ export default {
       const coupon = redemption ? await t.one('SELECT type, value::text FROM public.coupons WHERE id=$1', [redemption.coupon_id]) : null;
       const base = money(String(quote.subtotal), currency) - money(String(quote.offerDiscount), currency);
       const discountMinor = keptDiscount(coupon, base, currency);
-      if (discountMinor) { const last = quote.rows[quote.rows.length - 1]; last.discountMinor += discountMinor; last.lineTotal = major(last.lineMinor - last.discountMinor, currency); }
+      if (discountMinor) { const last = quote.rows[quote.rows.length - 1]; last.discountMinor = Math.min(last.discountMinor + discountMinor, last.lineMinor); last.lineTotal = major(last.lineMinor - last.discountMinor, currency); }
       const discount = major(discountMinor, currency), total = major(base - discountMinor + money(String(quote.delivery), currency), currency);
       await writeItems(t, orderId, quote, currency);
       const first = quote.rows[0];
       const row = await t.one(`UPDATE public.orders SET product_id=$2, product_name=$3, quantity=$4, amount=$5, delivery_fee=$6, merchandise_subtotal=$7, discount_amount=$8,
           bundle_id=$9, bundle_name=$10, bundle_label=$11, bundle_price=$12, bundle_quantity=$13, updated_at=now() WHERE id=$1 RETURNING id, amount, updated_at`,
-        [orderId, first.product.id, first.product.name, quote.rows.reduce((s, r) => s + r.qty, 0), total, quote.delivery, quote.subtotal, discount,
+        [orderId, first.product.id, first.product.name, first.qty, total, quote.delivery, quote.subtotal, discount,
           first.bundle?.id || null, first.bundle?.name || null, first.bundle?.label || null, first.bundlePrice, first.bundle?.quantity || null]);
       return { order_id: row.id, total: Number(row.amount), discount, updated_at: row.updated_at };
     }));

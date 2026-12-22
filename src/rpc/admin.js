@@ -204,7 +204,7 @@ export default {
         clients_to_delete: await countFor('clients'),
         products_to_delete: await countFor('products'),
         orders_to_delete: await countFor('orders'),
-        shipments_to_delete: await countFor('shipments'),
+        shipments_to_delete: await countFor('delivery_shipments'),
         members_to_delete: await countFor('store_members'),
         subscriptions_to_delete: await countFor('store_subscriptions'),
         wallets_to_delete: await countFor('store_wallets'),
@@ -242,7 +242,7 @@ export default {
 
       const deletedCategories = await deleteFor('categories');
       const deletedClients = await deleteFor('clients');
-      const deletedShipments = await deleteFor('shipments');
+      const deletedShipments = await deleteFor('delivery_shipments');
       const deletedOrders = await deleteFor('orders');
       const deletedProducts = await deleteFor('products');
       const deletedIntegrations =

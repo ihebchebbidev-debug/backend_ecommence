@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS public.coupon_redemptions (
 );
 GRANT ALL ON public.coupon_redemptions TO CURRENT_USER;
 ALTER TABLE public.coupon_redemptions ENABLE ROW LEVEL SECURITY;
+-- released = the coupon was given back when the order was cancelled/returned/trashed; the row persists so a restore can re-take it.
+ALTER TABLE public.coupon_redemptions ADD COLUMN IF NOT EXISTS released boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS public.commerce_attempts (
   key text PRIMARY KEY,
   window_start timestamptz NOT NULL,
@@ -62,7 +64,7 @@ WHERE n.type = 'order_cancelled' ON CONFLICT (order_id) DO NOTHING;
 -- No anonymous/authenticated grants or policies: clients must use authorized Node RPCs.
 CREATE OR REPLACE FUNCTION public.record_commerce_order_event() RETURNS trigger
 LANGUAGE plpgsql SET search_path = public AS $$
-DECLARE kind text; payload jsonb; changed int; old_holds boolean; new_holds boolean;
+DECLARE kind text; payload jsonb; changed int; old_holds boolean; new_holds boolean; rel_coupon uuid;
   releasing text[] := ARRAY['cancelled','canceled','rejected','returned'];
   consumed text[] := ARRAY['shipped','transit','in_transit','delivered'];
 BEGIN
@@ -92,12 +94,22 @@ BEGIN
         FROM (SELECT product_id, sum(quantity)::int AS qty FROM public.order_items WHERE order_id = NEW.id AND product_id IS NOT NULL GROUP BY product_id) i
         WHERE p.id = i.product_id AND p.stock IS NOT NULL;
       END IF;
+      -- Give the coupon back too (symmetric to stock): mark the redemption released and decrement used_count once.
+      UPDATE public.coupon_redemptions SET released = true WHERE order_id = NEW.id AND released = false RETURNING coupon_id INTO rel_coupon;
+      IF rel_coupon IS NOT NULL THEN
+        UPDATE public.coupons SET used_count = GREATEST(0, coalesce(used_count,0) - 1) WHERE id = rel_coupon;
+      END IF;
     ELSIF new_holds AND NOT old_holds THEN
       UPDATE public.order_stock_state SET released = false, updated_at = now() WHERE order_id = NEW.id AND released;
       IF FOUND THEN
-        UPDATE public.products p SET stock = p.stock - i.qty
+        UPDATE public.products p SET stock = GREATEST(0, p.stock - i.qty)
         FROM (SELECT product_id, sum(quantity)::int AS qty FROM public.order_items WHERE order_id = NEW.id AND product_id IS NOT NULL GROUP BY product_id) i
         WHERE p.id = i.product_id AND p.stock IS NOT NULL;
+      END IF;
+      -- Re-take the coupon too (symmetric): mark the redemption active again and re-increment used_count.
+      UPDATE public.coupon_redemptions SET released = false WHERE order_id = NEW.id AND released = true RETURNING coupon_id INTO rel_coupon;
+      IF rel_coupon IS NOT NULL THEN
+        UPDATE public.coupons SET used_count = coalesce(used_count,0) + 1 WHERE id = rel_coupon;
       END IF;
     END IF;
   END IF;

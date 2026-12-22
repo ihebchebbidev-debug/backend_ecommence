@@ -146,7 +146,9 @@ export async function priceCheckout(db, storeId, items, currency, code = '', loc
     const base = subtotal - offerMinor;
     const couponPart = i === rows.length-1 ? discount-allocated : base ? Number(BigInt(discount)*BigInt(r.lineMinor-r.offerMinor)/BigInt(base)) : 0;
     allocated += couponPart;
-    r.discountMinor = couponPart + r.offerMinor;
+    // Never discount a line below zero: a large coupon's rounding remainder on a tiny last line could exceed its value.
+    // The order total is computed independently below, so capping a line's displayed discount never changes the charge.
+    r.discountMinor = Math.min(couponPart + r.offerMinor, r.lineMinor);
     r.lineTotal = major(r.lineMinor-r.discountMinor,currency);
     r.deliveryFee = major(r.deliveryMinor,currency);
   });

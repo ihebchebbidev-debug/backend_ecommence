@@ -280,6 +280,7 @@ export default {
       if (rate) await t.q(`INSERT INTO public.currency_rates (base_currency, target_currency, rate, is_active, source) VALUES ('USD','TND',$1,true,'manual')`, [rate]);
       await t.q(`INSERT INTO public.admin_audit_logs (action, performed_by, details) VALUES ('EXCHANGE_RATE_SET', $1, $2)`, [ctx.userId, { rate: rate || null }]);
     });
+    RATE_CACHE.clear(); // a manual override must take effect now, not after the 5-minute cache TTL
     return rateInfo(ctx);
   },
 
