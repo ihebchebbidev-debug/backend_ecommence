@@ -124,6 +124,12 @@ export const policies = {
     // before this check; a shop owner/admin must never flip their own store active,
     // change its plan or clear a moderation flag over the generic data API.
     privilegedColumns: ['status', 'deleted_at', 'plan_id', 'subscription_plan', 'total_revenue', 'internal_notes', 'quarantine_reason', 'remediation_action'],
+    // privilegedColumns blocks WRITES only. For an anonymous storefront read the row is
+    // pinned by slug/id, so also strip the owner id, plan/billing figures, activity and the
+    // free-form settings blob — the public storefront only needs name/logo/locale/currency
+    // (see StorefrontApp) and everything else comes from the get_store_public_* RPCs.
+    // publicHidden is applied only when there is no session, so owners/members/admins keep them.
+    publicHidden: ['user_id', 'plan_id', 'subscription_plan', 'total_revenue', 'last_activity_at', 'settings'],
   },
 
   // ── user-scoped ────────────────────────────────────────────────────
