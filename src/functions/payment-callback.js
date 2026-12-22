@@ -299,7 +299,11 @@ export default async function paymentCallback(req, res, ctx) {
     // The webhook URL carries ?orderId=<our payment id> so we can find the row whatever
     // the provider posts in the body (e.g. Flouci posts its own payment_id, not ours).
     const query = req.query || {};
-    const callbackPaymentId = body.orderId || body.payment_id || body.order_id || query.orderId || query.payment || null;
+    // Our own payments.id arrives in the webhook URL we built (?orderId=<id>), so it is
+    // the trusted source and must win: a provider that posts its OWN id in the body (e.g.
+    // Flouci's body.payment_id) would otherwise be looked up as our primary key and 404 a
+    // legitimate callback. Prefer the query we control, then fall back to body fields.
+    const callbackPaymentId = query.orderId || query.payment || body.orderId || body.order_id || body.payment_id || null;
     const callbackPaymentRef =
       body.payment_ref || body.paymentRef || body.id || body.transaction_id || body.reference || body.token
       || query.payment_ref || query.reference || null;
