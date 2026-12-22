@@ -27,12 +27,15 @@ export default {
   async get_store_public_settings({ p_store_id }, ctx) {
     return cachedPublic(`settings:${p_store_id}`, async () => {
       if (!(await assertPublicStore(ctx, p_store_id))) return [];
-      // Never expose credentials (e.g. meta_access_token) to anonymous visitors.
+      // Never expose credentials (e.g. meta_access_token) to anonymous visitors,
+      // nor the fraud-protection thresholds (same denylist the REST public path uses):
+      // leaking the order limits lets an attacker tune spam to stay just under them.
       return ctx.q(
         `SELECT key, value FROM public.store_settings
           WHERE store_id = $1
             AND key NOT ILIKE '%token%' AND key NOT ILIKE '%secret%'
             AND key NOT ILIKE '%password%' AND key NOT ILIKE '%api_key%'
+            AND key <> ALL('{max_orders_per_phone,max_orders_per_ip,min_order_delay_hours,max_pending_orders}'::text[])
           ORDER BY key`,
         [p_store_id],
       );
@@ -96,7 +99,9 @@ export default {
   /** increment_sales_page_visit(p_page_id) → void */
   async increment_sales_page_visit({ p_page_id }, ctx) {
     await ctx.q(
-      `UPDATE public.store_sales_pages SET visits = visits + 1 WHERE id = $1 AND status = 'published'`,
+      // Sales-page status is 'active'/'draft' everywhere (publicScope, editor, agents);
+      // 'published' never matched, so live-page visits silently never incremented.
+      `UPDATE public.store_sales_pages SET visits = visits + 1 WHERE id = $1 AND status = 'active'`,
       [p_page_id],
     );
     return null;
