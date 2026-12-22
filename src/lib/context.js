@@ -74,6 +74,12 @@ export function makeContext({ userId = null, role = 'anon', claims = null } = {}
       if (!storeId) return null;
       if (ctx.isServiceRole) return 'owner';
       if (!ctx.userId) return null;
+      // A suspended/deleted account keeps a signed access token until it expires
+      // (~1h) even after its sessions are revoked, and ownership resolves from
+      // platform_stores.user_id — which suspend does not touch. Deny all store
+      // access the moment the profile is no longer active so a just-suspended
+      // owner cannot read customer data or write orders on their leftover token.
+      if (!(await ctx.isActiveUser())) return null;
       return memo(`role:${storeId}`, async () => {
         const owner = await one('SELECT 1 FROM public.platform_stores WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL', [storeId, ctx.userId]);
         if (owner) return 'owner';
@@ -85,6 +91,9 @@ export function makeContext({ userId = null, role = 'anon', claims = null } = {}
     /** user_store_ids() */
     async userStoreIds() {
       if (!ctx.userId) return [];
+      // Same reason as storeRole: a suspended/deleted profile must not enumerate
+      // or reach any store over a still-valid access token.
+      if (!ctx.isServiceRole && !(await ctx.isActiveUser())) return [];
       return memo('storeIds', async () => {
         const rows = await q(
           `SELECT id FROM public.platform_stores WHERE user_id = $1 AND deleted_at IS NULL
