@@ -94,6 +94,20 @@ async function scopeFilter(ctx, table, policy, op, query = {}) {
               params: [parentId],
             };
           }
+          // The storefront batches these child reads across the products on a page
+          // (e.g. product_options?product_id=in.(...) to know which cards need an option
+          // choice). Allow the in-list too, still scoped to active-store active products.
+          const parentIds = inUuidValues(query[policy.parent.column]);
+          if (parentIds && parentIds.length) {
+            return {
+              where: [
+                `"${policy.parent.column}" = ANY($1::uuid[])`,
+                `"${policy.parent.column}" IN (SELECT p.id FROM public.${policy.parent.table} p JOIN public.platform_stores s ON s.id = p.store_id
+                   WHERE p.id = ANY($1::uuid[]) AND p.status = 'active' AND s.status = 'active' AND s.deleted_at IS NULL)`,
+              ],
+              params: [parentIds],
+            };
+          }
         }
         if (op === 'insert' && policy.publicInsert) return { where: [], params: [] };
         throw forbidden('JWT required');
@@ -169,6 +183,21 @@ function eqValue(raw) {
   const v = Array.isArray(raw) ? raw[0] : raw;
   const m = String(v).match(/^eq\.(.+)$/);
   return m ? m[1] : null;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Parse a PostgREST `in.(a,b,c)` filter into an array of well-formed UUIDs (quotes stripped),
+// deduped and capped. Returns null when the filter is not an in-list. Non-UUID members are
+// dropped so the value can be bound as a uuid[] without a cast error.
+function inUuidValues(raw) {
+  if (!raw) return null;
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  const m = String(v).match(/^in\.\((.*)\)$/);
+  if (!m) return null;
+  const ids = m[1].split(',')
+    .map((s) => s.trim().replace(/^"(.*)"$/, '$1'))
+    .filter((s) => UUID_RE.test(s));
+  return [...new Set(ids)].slice(0, 300);
 }
 
 function requestedStoreId(query, col) {
