@@ -1,5 +1,5 @@
 // Port of supabase/functions/phone-otp/index.ts
-import { json, clientIp, methodGuard } from './_shared/respond.js';
+import { json, methodGuard } from './_shared/respond.js';
 import { config } from '../config.js';
 
 const MAX_PHONE_SENDS_1H = 3;
@@ -59,7 +59,9 @@ export default async function phoneOtp(req, res, ctx) {
     if (!rawPhone) return json(res, { error: 'Téléphone requis' }, 400);
 
     const phone = normalizePhone(rawPhone);
-    const ip = clientIp(req);
+    // Trust-proxy-aware client IP (same as the auth OTP / order-limit paths); the raw left-most
+    // X-Forwarded-For is client-spoofable and would let one caller dodge the per-IP send cap.
+    const ip = req.ctx?.requestIp || req.ip;
 
     if (!isTunisianPhone(phone)) {
       logAttempt(ctx, { userId, phone, method: channel, provider, ip, status: 'blocked', errorMsg: 'non_tunisian_number' });
@@ -214,7 +216,9 @@ export default async function phoneOtp(req, res, ctx) {
     if (!record) return json(res, { error: 'Code incorrect ou expiré — aucun OTP actif. Renvoyez un nouveau code.' }, 400);
 
     const targetPhone = phoneHint ?? record.phone;
-    const ip = clientIp(req);
+    // Trust-proxy-aware client IP (same as the auth OTP / order-limit paths); the raw left-most
+    // X-Forwarded-For is client-spoofable and would let one caller dodge the per-IP send cap.
+    const ip = req.ctx?.requestIp || req.ip;
 
     if (record.code === '__TWILIO__') {
       const pvsVerify = await ctx.q(
