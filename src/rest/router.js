@@ -219,10 +219,13 @@ async function maskPlanHidden(rows, policy, ctx) {
   if (!ids.length) return rows;
   const sql = policy.planMask
     ? "SELECT order_id AS id FROM public.store_plan_usage WHERE order_id = ANY($1::uuid[]) AND commission_status = 'unpaid'"
-    // A customer is hidden when every one of their orders is hidden (same rule as the customers list).
+    // A customer is hidden when every one of their non-abandoned orders is unpaid-commission
+    // hidden (same rule as get_store_clients_secure). The `status <> 'abandoned'` clause must
+    // match the RPC: an abandoned order has no store_plan_usage row, so without it such an
+    // order would count as a clean paid order and wrongly un-mask the client.
     : `SELECT c.id FROM unnest($1::uuid[]) AS c(id)
         WHERE EXISTS (SELECT 1 FROM public.orders o JOIN public.store_plan_usage pu ON pu.order_id = o.id AND pu.commission_status = 'unpaid' WHERE o.client_id = c.id)
-          AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id
+          AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
                 AND NOT EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid'))`;
   const hidden = new Set((await ctx.q(sql, [ids])).map((r) => String(r.id)));
   if (!hidden.size) return rows;

@@ -275,7 +275,8 @@ export default {
 
     const rows = await ctx.q(
       `SELECT id, order_number, client_name, client_phone, product_name, quantity, amount,
-              delivery_fee, status, region, notes, created_at, updated_at, confirmation_status, currency
+              delivery_fee, status, region, notes, created_at, updated_at, confirmation_status, currency,
+              EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = orders.id AND pu.commission_status = 'unpaid') AS plan_hidden
        FROM public.orders
        WHERE ${conds.join(' AND ')}
        ORDER BY created_at DESC
@@ -284,8 +285,14 @@ export default {
     );
     const count = await ctx.one(`SELECT COUNT(*)::int AS total FROM public.orders WHERE ${conds.join(' AND ')}`, params.slice(0, -2));
     const locked = await ctx.one('SELECT customer_data_locked FROM public.store_subscriptions WHERE store_id=$1 ORDER BY created_at DESC LIMIT 1', [session.store_id]);
-    const visible = locked?.customer_data_locked !== true;
-    return { data: visible ? rows : rows.map(r => ({ ...r, client_name: '••••', client_phone: '', region: '', notes: null })), total: count?.total ?? rows.length, customer_data_visible: visible };
+    const storeVisible = locked?.customer_data_locked !== true;
+    // Mask customer contact fields when the store lock is on OR the order carries an
+    // unpaid overage commission (same per-row rule the owner RPCs and mobile order
+    // paths apply), so a team member never sees PII the commission lock hides from
+    // everyone else. plan_hidden is stripped from each returned row.
+    const data = rows.map(({ plan_hidden, ...r }) =>
+      (storeVisible && plan_hidden !== true) ? r : { ...r, client_name: '••••', client_phone: '', region: '', notes: null });
+    return { data, total: count?.total ?? rows.length, customer_data_visible: storeVisible };
   },
 
   async agent_get_products({ p_session_id, p_search = null }, ctx) {
@@ -469,12 +476,34 @@ export default {
       params.push(limit, offset);
       const hidden = [...cols].filter((c) => NEVER_WRITE.has(c) && c.startsWith('credentials') || c === 'password_hash');
       const select = hidden.length ? [...cols].filter((c) => !hidden.includes(c)).map((c) => `"${c}"`).join(', ') : '*';
-      return ctx.q(
+      const listRows = await ctx.q(
         `SELECT ${select} FROM public.${mod.table} WHERE ${conds.join(' AND ')}
          ORDER BY ${cols.has('created_at') ? 'created_at DESC NULLS LAST' : 'id'}
          LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params,
       );
+      // Clients with an unpaid overage commission are masked everywhere else (owner RPC
+      // get_store_clients_secure, generic REST planMaskClients); a team member listing
+      // clients must see the same per-row mask, not clear PII. Same abandoned-aware rule.
+      if (p_module === 'clients' && listRows.length) {
+        const cids = listRows.map((r) => r.id).filter(Boolean);
+        if (cids.length) {
+          const commissionHidden = new Set((await ctx.q(
+            `SELECT c.id FROM unnest($1::uuid[]) AS c(id)
+               WHERE EXISTS (SELECT 1 FROM public.orders o JOIN public.store_plan_usage pu ON pu.order_id = o.id AND pu.commission_status = 'unpaid' WHERE o.client_id = c.id)
+                 AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
+                   AND NOT EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid'))`,
+            [cids],
+          )).map((r) => String(r.id)));
+          if (commissionHidden.size) {
+            for (const r of listRows) {
+              if (!commissionHidden.has(String(r.id))) continue;
+              for (const c of ['name', 'phone', 'email', 'note']) if (c in r) r[c] = null;
+            }
+          }
+        }
+      }
+      return listRows;
     }
 
     if (p_module === 'livraison') throw forbidden('Use the carrier shipment workflow; direct shipment writes are forbidden');
