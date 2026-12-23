@@ -78,6 +78,22 @@ export function cleanPatch(patch) {
 
 const RETURNING = 'id, order_number, status, client_name, client_phone, city, address, notes, amount, currency, prepared_at, prepared_by, updated_at';
 
+// The write RPCs return the full order so the app can refresh the row in place,
+// but that response must obey the same gates as every read path: the shop's
+// customer-data lock (actor.visible=false) and the unpaid-commission paywall
+// (an order with a store_plan_usage row commission_status='unpaid'). Without
+// this, a status write, a notes edit under the lock, or a prepare scan would
+// hand back client_name/phone/city/address/notes that get_store_orders_secure,
+// the generic REST mask and mobile_order_history all hide. Mirrors the history
+// path's hidden-field set.
+const MASKED_ORDER_FIELDS = ['client_name', 'client_phone', 'city', 'address', 'notes'];
+function maskOrderOut(order, hide) {
+  if (!order || !hide) return order;
+  const out = { ...order };
+  for (const f of MASKED_ORDER_FIELDS) if (f in out) out[f] = null;
+  return out;
+}
+
 export default {
   /** Edit customer details and notes, rejecting edits made on an outdated copy. */
   async mobile_order_update(args, ctx) {
@@ -95,7 +111,7 @@ export default {
       const keys = Object.keys(patch);
       const sets = keys.map((k, i) => `${k}=$${i + 3}`).join(', ');
       const order = await t.one(`UPDATE public.orders SET ${sets}, updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING ${RETURNING}`, [orderId, actor.storeId, ...keys.map(k => patch[k])]);
-      return { outcome: 'updated', order };
+      return { outcome: 'updated', order: maskOrderOut(order, !actor.visible || !!planHidden) };
     }));
   },
 
@@ -105,6 +121,8 @@ export default {
     const orderId = id(args.p_order_id), key = idempotencyKey(args.p_idempotency_key), status = args.p_status;
     const allowed = actor.kind === 'member' ? MEMBER_STATUSES : SELLER_STATUSES;
     if (!allowed.includes(status)) throw badRequest('Invalid order status');
+    const planHidden = await ctx.one("SELECT 1 FROM public.store_plan_usage WHERE order_id=$1 AND commission_status='unpaid'", [orderId]);
+    const hide = !actor.visible || !!planHidden;
     return ctx.tx(async t => once(t, actor.storeId, key, 'order_status', async () => {
       await setActor(t, actor);
       const row = await t.one('SELECT id, status, updated_at FROM public.orders WHERE id=$1 AND store_id=$2 AND deleted_at IS NULL FOR UPDATE', [orderId, actor.storeId]);
@@ -113,7 +131,7 @@ export default {
       if (row.status === 'abandoned') throw conflict('Incomplete checkouts are read-only', 'ORDER_ABANDONED');
       if (!sameVersion(row, args.p_expected_updated_at)) throw conflict('Order changed since it was opened', 'STALE_ORDER');
       if (actor.confirmationAgent && (!CONFIRMATION_STATUSES.includes(status) || !CONFIRMATION_STATUSES.includes(row.status || 'pending'))) throw forbidden('Confirmation agents can only handle orders awaiting confirmation');
-      if (row.status === status) return { outcome: 'unchanged', order: await t.one(`SELECT ${RETURNING} FROM public.orders WHERE id=$1`, [orderId]) };
+      if (row.status === status) return { outcome: 'unchanged', order: maskOrderOut(await t.one(`SELECT ${RETURNING} FROM public.orders WHERE id=$1`, [orderId]), hide) };
       const order = await t.one(`UPDATE public.orders SET status=$3,
           confirmation_status=CASE WHEN $3=ANY($4::text[]) THEN $3 ELSE confirmation_status END,
           confirmed_at=CASE WHEN $3='confirmed' THEN COALESCE(confirmed_at,now()) ELSE confirmed_at END,
@@ -121,7 +139,7 @@ export default {
           updated_at=now()
         WHERE id=$1 AND store_id=$2 RETURNING ${RETURNING}`,
         [orderId, actor.storeId, status, CONFIRMATION_STATUSES, actor.kind === 'member', actor.kind === 'member' ? actor.actorId : null, actor.name]);
-      return { outcome: 'updated', order };
+      return { outcome: 'updated', order: maskOrderOut(order, hide) };
     }));
   },
 
@@ -162,10 +180,12 @@ export default {
       if (rows.length > 1) return { outcome: 'ambiguous' };
       const row = rows[0];
       if (NOT_PREPARABLE.includes(row.status)) return { outcome: 'not_preparable', status: row.status, order_id: row.id };
-      if (row.prepared_at) return { outcome: 'already_prepared', order: await t.one(`SELECT ${RETURNING} FROM public.orders WHERE id=$1`, [row.id]) };
+      const planHidden = await t.one("SELECT 1 FROM public.store_plan_usage WHERE order_id=$1 AND commission_status='unpaid'", [row.id]);
+      const hide = !actor.visible || !!planHidden;
+      if (row.prepared_at) return { outcome: 'already_prepared', order: maskOrderOut(await t.one(`SELECT ${RETURNING} FROM public.orders WHERE id=$1`, [row.id]), hide) };
       const order = await t.one(`UPDATE public.orders SET prepared_at=now(), prepared_by=$3, updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING ${RETURNING}`,
         [row.id, actor.storeId, actor.name || (actor.kind === 'seller' ? 'owner' : 'member')]);
-      return { outcome: 'prepared', order };
+      return { outcome: 'prepared', order: maskOrderOut(order, hide) };
     }));
   },
 };
