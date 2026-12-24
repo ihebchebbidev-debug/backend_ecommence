@@ -43,9 +43,15 @@ export async function eraseShopRecords(db, storeIds) {
 export async function drainErasureFiles(db = { q }, storageDir = config.storageDir, userId = null) {
   const jobs = await db.q(`SELECT id, bucket_id, name FROM auth.account_erasure_files ${userId ? 'WHERE user_id=$1' : ''} ORDER BY id LIMIT 1000`, userId ? [userId] : []);
   let failed = 0;
+  // Canonicalize the root once so the containment checks below compare like with like:
+  // fs.realpath resolves symlinks and, on Windows, 8.3 short names and drive-letter case,
+  // which a bare path.resolve leaves untouched — otherwise a legitimate file under a
+  // non-canonical storage path would fail the realpath comparison and never be erased.
+  const resolvedRoot = path.resolve(storageDir);
+  const root = await fs.realpath(resolvedRoot).catch(() => resolvedRoot);
   for (const job of jobs) {
     try {
-      const root = path.resolve(storageDir), destination = path.resolve(root, job.bucket_id, job.name);
+      const destination = path.resolve(root, job.bucket_id, job.name);
       if (!/^[a-z0-9][a-z0-9._-]{1,62}$/.test(job.bucket_id) || !destination.startsWith(`${root}${path.sep}`)) throw new Error('Invalid erasure path');
       // Do not follow directory symlinks outside storage.
       const parent = await fs.realpath(path.dirname(destination)).catch(e => { if (e.code === 'ENOENT') return null; throw e; });
