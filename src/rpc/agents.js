@@ -209,12 +209,7 @@ export default {
       const duplicate = await t.one(`SELECT id FROM public.team_members WHERE ($1::uuid IS NULL OR id<>$1) AND
         (lower(username)=$2 OR ($3<>'' AND lower(email)=$3)) LIMIT 1`, [p_member_id,username,email]);
       if (duplicate) throw badRequest('Username or email already in use');
-      if (!p_member_id) {
-        if (!/^[a-f0-9]{64}$/.test(p_values.password_hash || '')) throw badRequest('Password required');
-        const max = await billing.plan_limit({p_store_id,p_limit_key:'max_team_members'},{...ctx,q:t.q,one:t.one});
-        const count = await t.one('SELECT count(*)::int AS count FROM public.team_members WHERE store_id=$1',[p_store_id]);
-        if (max == null || (max > 0 && count.count >= max)) throw forbidden('Team member limit reached', { code: 'team_member_limit' });
-      }
+      if (!p_member_id && !/^[a-f0-9]{64}$/.test(p_values.password_hash || '')) throw badRequest('Password required');
       const allowed = ['name','first_name','last_name','phone','role','shift','available','status','permissions','password_hash','is_confirmation_agent'];
       const values = Object.fromEntries(Object.entries(p_values).filter(([key]) => allowed.includes(key)));
       if (values.password_hash && !/^[a-f0-9]{64}$/.test(values.password_hash)) throw badRequest('Invalid password');
@@ -223,6 +218,14 @@ export default {
       if (values.is_confirmation_agent && !await billing.plan_allows({p_store_id,p_feature_key:'has_confirmation_agents'}, {...ctx,q:t.q,one:t.one})) throw forbidden('Confirmation agents unavailable on this plan');
       if (!['active','inactive'].includes(values.status)) throw badRequest('Invalid member status');
       if (values.is_confirmation_agent != null && typeof values.is_confirmation_agent !== 'boolean') throw badRequest('Invalid confirmation agent flag');
+      // The plan seat limit counts ACTIVE members only, so a revoked/inactive seat is freed and
+      // reusable. Enforce it whenever this member will be active — on creation and when an existing
+      // inactive member is switched back on — counting the others, so neither path exceeds the plan.
+      if (values.status === 'active') {
+        const max = await billing.plan_limit({p_store_id,p_limit_key:'max_team_members'},{...ctx,q:t.q,one:t.one});
+        const active = await t.one(`SELECT count(*)::int AS count FROM public.team_members WHERE store_id=$1 AND status='active' AND ($2::uuid IS NULL OR id<>$2)`,[p_store_id,p_member_id]);
+        if (max == null || (max > 0 && active.count >= max)) throw forbidden('Team member limit reached', { code: 'team_member_limit' });
+      }
       const keys = Object.keys(values);
       const encoded = keys.map(key => key === 'permissions' ? JSON.stringify(values[key]) : values[key]);
       const row = p_member_id

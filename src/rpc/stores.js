@@ -148,6 +148,7 @@ export default {
               (s.user_id = $1) AS is_owner
          FROM public.platform_stores s
          LEFT JOIN public.store_members m ON m.store_id = s.id AND m.user_id = $1
+           AND m.deleted_at IS NULL AND coalesce(m.status,'') NOT IN ('pending','disabled','inactive','revoked','suspended')
         WHERE s.deleted_at IS NULL AND (s.user_id = $1 OR m.user_id = $1)
         ORDER BY s.id, s.created_at DESC`,
       [ctx.userId],

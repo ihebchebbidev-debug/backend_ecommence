@@ -839,6 +839,10 @@ const RPC_ONLY_WRITE_TABLES = new Set([
   'store_wallets',
   'wallet_transactions',
   'otp_verification_logs',
+  // Team members carry plan seat limits and the paid confirmation-agent gate, enforced only
+  // in team_save_member / team_revoke_member. Force every write through those audited RPCs so a
+  // generic REST write can't add an over-limit seat or switch on a paid feature unchecked.
+  'team_members',
 ]);
 
 export { scopeFilter, respond, preferences, wantsSingle, authorizeWrite, loadEmbeds };
