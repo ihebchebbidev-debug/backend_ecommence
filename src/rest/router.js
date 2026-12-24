@@ -451,11 +451,12 @@ restRouter.get(
     const offset = built.offset || range?.offset || 0;
 
     const prefs = preferences(req);
-    let total = null;
-    if (prefs.count || req.headers.range) {
-      const countRow = await ctx.one(`SELECT count(*)::bigint AS c FROM public.${ident(table)}${built.where}`, params);
-      total = Number(countRow?.c ?? 0);
-    }
+    // Count and data are independent reads, each on its own pooled connection, so run
+    // them together instead of back to back. Snapshot the WHERE params before the
+    // LIMIT/OFFSET pushes below, so the count query binds exactly the filter parameters.
+    const wantCount = prefs.count || !!req.headers.range;
+    const countParams = wantCount ? [...params] : null;
+    const countSql = `SELECT count(*)::bigint AS c FROM public.${ident(table)}${built.where}`;
 
     const selectCols = columns === '*' ? '*' : `${columns}, "id"`;
     // Masked tables always fetch the row id so the unpaid-commission mask can
@@ -466,7 +467,12 @@ restRouter.get(
     if (limit !== null) { params.push(limit); sql += ` LIMIT $${params.length}`; }
     if (offset) { params.push(offset); sql += ` OFFSET $${params.length}`; }
 
-    let rows = await withSelfHeal(table, null, () => ctx.q(sql, params));
+    const [countRow, rows0] = await Promise.all([
+      wantCount ? ctx.one(countSql, countParams) : Promise.resolve(null),
+      withSelfHeal(table, null, () => ctx.q(sql, params)),
+    ]);
+    const total = wantCount ? Number(countRow?.c ?? 0) : null;
+    let rows = rows0;
     if (embeds.length) rows = await loadEmbeds(ctx, rows, embeds, table);
     rows = await stripHidden(rows, policy, ctx, table);
     if (addedId && masked && !embeds.length) rows = rows.map(({ id: _id, ...rest }) => rest);

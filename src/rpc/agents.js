@@ -273,18 +273,22 @@ export default {
     params.push(p_offset);
     const offsetIdx = params.length;
 
-    const rows = await ctx.q(
-      `SELECT id, order_number, client_name, client_phone, product_name, quantity, amount,
-              delivery_fee, status, region, notes, created_at, updated_at, confirmation_status, currency,
-              EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = orders.id AND pu.commission_status = 'unpaid') AS plan_hidden
-       FROM public.orders
-       WHERE ${conds.join(' AND ')}
-       ORDER BY created_at DESC
-       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
-      params,
-    );
-    const count = await ctx.one(`SELECT COUNT(*)::int AS total FROM public.orders WHERE ${conds.join(' AND ')}`, params.slice(0, -2));
-    const locked = await ctx.one('SELECT customer_data_locked FROM public.store_subscriptions WHERE store_id=$1 ORDER BY created_at DESC LIMIT 1', [session.store_id]);
+    // The page, the total count and the store lock are independent reads — run them
+    // together on their own pooled connections instead of three sequential round trips.
+    const [rows, count, locked] = await Promise.all([
+      ctx.q(
+        `SELECT id, order_number, client_name, client_phone, product_name, quantity, amount,
+                delivery_fee, status, region, notes, created_at, updated_at, confirmation_status, currency,
+                EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = orders.id AND pu.commission_status = 'unpaid') AS plan_hidden
+         FROM public.orders
+         WHERE ${conds.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        params,
+      ),
+      ctx.one(`SELECT COUNT(*)::int AS total FROM public.orders WHERE ${conds.join(' AND ')}`, params.slice(0, -2)),
+      ctx.one('SELECT customer_data_locked FROM public.store_subscriptions WHERE store_id=$1 ORDER BY created_at DESC LIMIT 1', [session.store_id]),
+    ]);
     const storeVisible = locked?.customer_data_locked !== true;
     // Mask customer contact fields when the store lock is on OR the order carries an
     // unpaid overage commission (same per-row rule the owner RPCs and mobile order
@@ -346,14 +350,16 @@ export default {
   async team_get_stats({ p_session_id }, ctx) {
     const session = await loadSession(ctx, p_session_id);
     need(session, 'statistiques');
-    const row = await ctx.one(`SELECT count(*)::int AS total_orders,
+    const [row, store] = await Promise.all([
+      ctx.one(`SELECT count(*)::int AS total_orders,
       count(*) FILTER (WHERE status='confirmed')::int AS confirmed_orders,
       count(*) FILTER (WHERE status='delivered')::int AS delivered_orders,
       count(*) FILTER (WHERE status='pending')::int AS pending_orders,
       COALESCE(sum(amount) FILTER (WHERE status='delivered'),0) AS total_revenue
       FROM public.orders WHERE store_id=$1 AND deleted_at IS NULL AND coalesce(status,'') <> 'abandoned'
-      AND ($2::boolean=false OR status=ANY($3::text[]))`, [session.store_id,session.is_confirmation_agent,CONFIRMATION_STATUSES]);
-    const store = await ctx.one('SELECT currency FROM public.platform_stores WHERE id=$1',[session.store_id]);
+      AND ($2::boolean=false OR status=ANY($3::text[]))`, [session.store_id,session.is_confirmation_agent,CONFIRMATION_STATUSES]),
+      ctx.one('SELECT currency FROM public.platform_stores WHERE id=$1',[session.store_id]),
+    ]);
     return {...row,currency:store?.currency};
   },
 
