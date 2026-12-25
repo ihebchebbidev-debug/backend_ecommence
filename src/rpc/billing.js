@@ -120,6 +120,28 @@ export default {
   },
 
   /**
+   * retention_simulate({ op, ... }) → stateless data-retention schedule calculator (spec §12).
+   * Public: pure date math, leaks nothing. Backs the "your data is kept until…" notice and lets the
+   * SQL retention functions be checked against src/lib/retentionSchedule.ts. Ops:
+   * schedule (expiry → milestones), phase (expiry,now → retained|warning|due_for_deletion),
+   * reservation (deletion_date,now → bool). Performs no deletion.
+   */
+  async retention_simulate(args, ctx) {
+    const op = String(args?.op || '');
+    const call = async (sql, params) => (await ctx.one(sql, params))?.v ?? null;
+    switch (op) {
+      case 'schedule':
+        return call('SELECT public.sub_retention_schedule($1) AS v', [args.expiry]);
+      case 'phase':
+        return call('SELECT public.sub_retention_phase($1,$2) AS v', [args.expiry, args.now]);
+      case 'reservation':
+        return call('SELECT public.sub_name_reservation_active($1,$2) AS v', [args.deletion_date, args.now]);
+      default:
+        throw badRequest('Unknown retention_simulate op');
+    }
+  },
+
+  /**
    * account_subscription_state(p_store_id) → unified subscription state (spec §16/§24) for the
    * account owning the store: plan + catalogue limits, current-cycle order count (shadow ledger),
    * blocked capacity, annual-bonus balance, period window. Read-only; the state table enforces
