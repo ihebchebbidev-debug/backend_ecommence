@@ -84,6 +84,17 @@ export default {
     }
   },
 
+  /**
+   * account_usage_overview(p_store_id) → shadow order-count usage for the account owning the store
+   * (current month + lifetime + contributing stores). Read-only; the account-wide ledger runs
+   * alongside the live meter and enforces nothing. For cutover validation and the future dashboard.
+   */
+  async account_usage_overview({ p_store_id }, ctx) {
+    await ctx.assertStoreAccess(p_store_id);
+    const row = await ctx.one('SELECT public.account_usage_overview($1) AS v', [p_store_id]);
+    return row?.v ?? null;
+  },
+
   /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
