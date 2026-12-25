@@ -1,6 +1,8 @@
 -- Plans: Essentiel / Expansion / Performance / Prestige (billing only; features identical).
 -- Every recorded order is counted once into store_plan_usage by trigger, whatever path created it.
--- Unpaid overage commissions hide that order's customer data until paid, cancelled or settled.
+-- Fixed-price plans only: no commission (the gateway forbids fees proportional to sales value).
+-- Overage over a plan's included volume is still recorded so quota alerts can suggest an upgrade,
+-- but it is never charged and never hides customer data. (Legacy masking columns kept but inert.)
 -- Billing is denominated natively in TND: quotas, overage and commission are all TND. The
 -- legacy *_usd column/field names are kept for contract stability but now hold TND values
 -- (one-time cutover at the bottom of this file converts any pre-existing USD rows).
@@ -167,9 +169,11 @@ BEGIN
     over := round(v_tnd - covered, 3);
     UPDATE public.store_plan_state SET allowance_used_tnd = allowance_used_tnd + covered, updated_at = now() WHERE store_id = NEW.store_id;
   END IF;
+  -- Fixed-price plans only: no commission on overage (the gateway forbids fees proportional to
+  -- sales). The overage is still recorded so quota alerts can suggest an upgrade, but it never
+  -- charges a fee and never marks an order 'unpaid', so customer data is never hidden.
   INSERT INTO public.store_plan_usage (order_id, store_id, plan_code, cycle_start, value_usd, value_tnd, rate, allowance_tnd, overage_usd, commission_usd, commission_status)
-  VALUES (NEW.id, NEW.store_id, st.plan_code, cur, v_usd, v_tnd, tnd_rate, covered, over, round(over * 0.003, 3),
-          CASE WHEN round(over * 0.003, 3) > 0 THEN 'unpaid' ELSE 'none' END)
+  VALUES (NEW.id, NEW.store_id, st.plan_code, cur, v_usd, v_tnd, tnd_rate, covered, over, 0, 'none')
   ON CONFLICT (order_id) DO NOTHING;
   PERFORM public.plan_quota_alerts(NEW.store_id);
   RETURN NEW;
@@ -297,5 +301,17 @@ BEGIN
        SET cycle_carry_usd = round(cycle_carry_usd * public.plan_usd_rate('TND'), 3)
      WHERE cycle_carry_usd <> 0;
     INSERT INTO public.plan_billing_migrations (key) VALUES ('tnd_native_2026_12');
+  END IF;
+END $$;
+
+-- Commission removed (fixed-price plans only): waive every overage still marked unpaid, so no
+-- order stays masked under the old commission model. One-time, keyed so it runs exactly once.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.plan_billing_migrations WHERE key = 'commission_removed_2026_12') THEN
+    UPDATE public.store_plan_usage
+       SET commission_usd = 0, commission_status = 'settled', resolved_at = now()
+     WHERE commission_status = 'unpaid';
+    INSERT INTO public.plan_billing_migrations (key) VALUES ('commission_removed_2026_12');
   END IF;
 END $$;
