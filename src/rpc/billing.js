@@ -119,6 +119,18 @@ export default {
     }
   },
 
+  /**
+   * account_subscription_state(p_store_id) → unified subscription state (spec §16/§24) for the
+   * account owning the store: plan + catalogue limits, current-cycle order count (shadow ledger),
+   * blocked capacity, annual-bonus balance, period window. Read-only; the state table enforces
+   * nothing yet. Store-access gated.
+   */
+  async account_subscription_state({ p_store_id }, ctx) {
+    await ctx.assertStoreAccess(p_store_id);
+    const row = await ctx.one('SELECT public.account_subscription_state($1) AS v', [p_store_id]);
+    return row?.v ?? null;
+  },
+
   /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
