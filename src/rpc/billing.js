@@ -47,6 +47,17 @@ async function getPlanLimits(ctx, storeId) {
 }
 
 export default {
+  /**
+   * subscription_catalog() → the central plan catalogue (spec §1): plans with order-count
+   * quotas, annual bonuses, blocked limits, store/user limits, priority support and HT/TVA/TTC.
+   * Public and unauthenticated — the pricing page is sign-in free and must read plan numbers
+   * from here rather than hardcoding a separate table.
+   */
+  async subscription_catalog(_args, ctx) {
+    const row = await ctx.one('SELECT public.subscription_catalog() AS v');
+    return row?.v ?? null;
+  },
+
   /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
