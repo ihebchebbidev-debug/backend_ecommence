@@ -58,6 +58,32 @@ export default {
     return row?.v ?? null;
   },
 
+  /**
+   * quota_simulate({ op, ... }) → stateless order-count calculator (spec §7–§9). Public: pure math
+   * on the counts the caller passes, leaking nothing. Backs the dashboard upgrade/renewal preview
+   * ("how many blocked orders will open, what remains") and lets the SQL quota functions be checked
+   * against src/lib/quotaEngine.ts. Ops: receive, open_fifo, cycle_grant, upgrade_grant, upgrade_bonus.
+   */
+  async quota_simulate(args, ctx) {
+    const op = String(args?.op || '');
+    const n = (v) => (v == null || v === '' ? null : Math.trunc(Number(v)));
+    const call = async (sql, params) => (await ctx.one(sql, params))?.v ?? null;
+    switch (op) {
+      case 'receive':
+        return call('SELECT public.quota_receive_order($1,$2,$3,$4) AS v', [n(args.monthly), n(args.bonus), n(args.blocked), n(args.blocked_limit)]);
+      case 'open_fifo':
+        return call('SELECT public.quota_open_fifo($1,$2) AS v', [n(args.quota), n(args.blocked)]);
+      case 'cycle_grant':
+        return call('SELECT public.quota_cycle_grant($1,$2) AS v', [n(args.blocked), n(args.new_quota)]);
+      case 'upgrade_grant':
+        return call('SELECT public.quota_upgrade_grant($1,$2,$3) AS v', [n(args.consumed), n(args.new_quota), n(args.blocked)]);
+      case 'upgrade_bonus':
+        return call('SELECT public.quota_upgrade_bonus($1,$2,$3) AS v', [n(args.remaining), n(args.old_bonus), n(args.new_bonus)]);
+      default:
+        throw badRequest('Unknown quota_simulate op');
+    }
+  },
+
   /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
