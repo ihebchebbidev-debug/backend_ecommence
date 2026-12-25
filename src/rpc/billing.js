@@ -95,6 +95,30 @@ export default {
     return row?.v ?? null;
   },
 
+  /**
+   * lifecycle_simulate({ op, ... }) → stateless subscription cycle-date / renewal calculator
+   * (spec §5). Public: pure date math, leaks nothing. Backs the dashboard renewal preview and lets
+   * the SQL lifecycle functions be checked against src/lib/subscriptionLifecycle.ts. Ops:
+   * add_months, add_periods, period_index, renewal.
+   */
+  async lifecycle_simulate(args, ctx) {
+    const op = String(args?.op || '');
+    const cyc = args.cycle === 'annual' ? 'annual' : 'monthly';
+    const call = async (sql, params) => (await ctx.one(sql, params))?.v ?? null;
+    switch (op) {
+      case 'add_months':
+        return call('SELECT public.sub_add_months($1,$2) AS v', [args.anchor, Math.trunc(Number(args.n))]);
+      case 'add_periods':
+        return call('SELECT public.sub_add_periods($1,$2,$3) AS v', [args.anchor, Math.trunc(Number(args.n)), cyc]);
+      case 'period_index':
+        return call('SELECT public.sub_period_index($1,$2,$3) AS v', [args.anchor, args.at, cyc]);
+      case 'renewal':
+        return call('SELECT public.sub_plan_renewal($1,$2,$3,$4) AS v', [args.anchor, args.period_end, args.payment, cyc]);
+      default:
+        throw badRequest('Unknown lifecycle_simulate op');
+    }
+  },
+
   /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
