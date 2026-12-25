@@ -147,9 +147,15 @@ export function registerGoogleAuth(router, { newSession, assertUsable, createAcc
     const { code, verifier } = req.body || {};
     const bad = () => new ApiError(400, 'Connexion Google expirée, recommencez', { code: 'google_handoff_invalid' });
     if (typeof code !== 'string' || code.length < 20 || code.length > 200) throw bad();
-    const row = await one(`UPDATE public.auth_google_handoffs SET used_at = now()
-      WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING challenge, result`, [hashCode(code)]);
+    // Verify the PKCE verifier BEFORE burning the one-time code, so a wrong verifier
+    // cannot consume the handoff and lock out the legitimate phone that holds the real verifier.
+    const row = await one(`SELECT challenge, result FROM public.auth_google_handoffs
+      WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now()`, [hashCode(code)]);
     if (!row || !verifierMatches(verifier, row.challenge)) throw bad();
+    // Claim it atomically; the used_at IS NULL guard keeps redemption strictly one-time under races.
+    const claimed = await one(`UPDATE public.auth_google_handoffs SET used_at = now()
+      WHERE code_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING id`, [hashCode(code)]);
+    if (!claimed) throw bad();
     const result = row.result || {};
     if (result.status !== 'signed_in') return res.json(result);
     const user = await one('SELECT * FROM auth.users WHERE id = $1 AND deleted_at IS NULL', [result.user_id]);
