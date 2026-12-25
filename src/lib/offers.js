@@ -45,18 +45,31 @@ export async function applyOffers(db, storeId, rows, toMinor) {
     const lines = rows.filter(r => !r.bundle && !claimed.has(r) && r.item?.gift_box_id === box.id);
     const sets = Math.min(...box.product_ids.map(pid => lines.filter(r => r.product.id === pid).reduce((s, r) => s + r.qty, 0)));
     if (!sets || !Number.isFinite(sets)) continue;
+    // Take `sets` units per product across ALL its lines (a product can span several lines when the
+    // shopper picked different option prices); value and discount-spread must cover every contributing
+    // line, not just the first, or the box is mis-priced and the untaken line escapes `claimed` and
+    // double-dips into volume/bxgy below.
     let full = 0;
-    for (const pid of box.product_ids) { const r = lines.find(x => x.product.id === pid); full += unitOf(r) * sets; }
+    const contrib = []; // { r, units } per line that supplies units to the set
+    for (const pid of box.product_ids) {
+      let need = sets;
+      for (const r of lines.filter(x => x.product.id === pid)) {
+        if (need <= 0) break;
+        const take = Math.min(need, r.qty);
+        full += unitOf(r) * take; need -= take;
+        contrib.push({ r, units: take });
+      }
+    }
     const boxMinor = toMinor(box.price) * sets;
     const amount = Math.max(0, Math.round(full - boxMinor));
     if (!amount) continue;
-    // Spread over the box lines proportionally.
-    const boxLines = box.product_ids.map(pid => lines.find(x => x.product.id === pid));
+    // Spread over the contributing lines proportionally to the value each supplied.
     let left = amount;
-    boxLines.forEach((r, i) => {
-      const share = i === boxLines.length - 1 ? left : Math.round(amount * (unitOf(r) * sets) / full);
-      r.offerMinor += share; left -= share; claimed.add(r);
+    contrib.forEach(({ r, units }, i) => {
+      const share = i === contrib.length - 1 ? left : Math.round(amount * (unitOf(r) * units) / full);
+      r.offerMinor += share; left -= share;
     });
+    for (const { r } of contrib) claimed.add(r);
     applied.push({ type: 'gift_box', id: box.id, name: box.name, amount });
   }
 
