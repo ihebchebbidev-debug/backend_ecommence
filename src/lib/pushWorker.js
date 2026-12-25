@@ -22,15 +22,22 @@ export async function deliverPush(q, log, send = defaultSend) {
       AND NOT EXISTS (SELECT 1 FROM public.push_deliveries d WHERE d.notification_id=n.id AND d.device_id=$5)
       ORDER BY n.created_at LIMIT 20`, [device.store_id, types, device.created_at, String(WINDOW_MINUTES), device.id]);
     const messages = [];
+    const claimedIds = [];
     for (const n of fresh) {
       const claimed = await q('INSERT INTO public.push_deliveries(notification_id,device_id) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING notification_id', [n.id, device.id]);
-      if (claimed.length) messages.push(pushMessage(device, n));
+      if (claimed.length) { messages.push(pushMessage(device, n)); claimedIds.push(n.id); }
     }
     if (!messages.length) continue;
     try {
       const tickets = await send(messages);
       if (tickets.some(t => t?.details?.error === 'DeviceNotRegistered')) await q('UPDATE public.push_devices SET revoked_at=now() WHERE id=$1', [device.id]);
-    } catch (e) { log?.warn?.('push send failed', { message: e.message }); }
+    } catch (e) {
+      // The claim is taken before send() so concurrent ticks never double-send; but a transient
+      // Expo failure (5xx/network) must not swallow the alert forever. Release the claims so the
+      // notifications are retried on the next tick (within the window), like the webhook/email workers.
+      await q('DELETE FROM public.push_deliveries WHERE device_id=$1 AND notification_id = ANY($2::uuid[])', [device.id, claimedIds]).catch(() => {});
+      log?.warn?.('push send failed', { message: e.message });
+    }
   }
 }
 
