@@ -56,7 +56,7 @@ CREATE OR REPLACE FUNCTION public.award_order_loyalty() RETURNS trigger LANGUAGE
 DECLARE s public.store_loyalty_settings%ROWTYPE; digits text; pts integer; inserted bigint; earned integer; have integer; back integer;
 BEGIN
   IF NEW.deleted_at IS NOT NULL THEN RETURN NEW; END IF;
-  IF NEW.status IN ('cancelled','returned','rejected') OR coalesce(NEW.delivery_status,'') IN ('cancelled','returned','rejected') THEN
+  IF NEW.status IN ('cancelled','canceled','returned','rejected') OR coalesce(NEW.delivery_status,'') IN ('cancelled','canceled','returned','rejected') THEN
     SELECT phone, points INTO digits, earned FROM public.store_loyalty_ledger WHERE order_id=NEW.id AND reason='order_delivered';
     IF NOT FOUND THEN RETURN NEW; END IF;
     SELECT points INTO have FROM public.store_loyalty_accounts WHERE store_id=NEW.store_id AND phone=digits FOR UPDATE;
