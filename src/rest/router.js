@@ -500,6 +500,8 @@ restRouter.post(
 
     // Authorize each row against its own store / user.
     for (const row of rowsIn) await authorizeWrite(ctx, table, policy, row, 'insert');
+    // Enforce "only one option per product carries prices" across the whole batch too.
+    if (table === 'product_options') assertBatchOnePricedOption(rowsIn);
 
     // Any attribute in the payload that has no column yet gets one.
     await ensureShape(table, rowsIn);
@@ -682,6 +684,26 @@ async function assertSingleProductPricedOption(ctx, row, query) {
   if (siblings.some((o) => detailsHavePrice(o.value_details))) throw badRequest('Une seule option peut avoir ses propres prix', { code: 'OPTION_DETAILS' });
 }
 
+/**
+ * Same-batch guard for a bulk product_options INSERT: the per-row
+ * assertSingleProductPricedOption only sees siblings already in the DB, so two
+ * brand-new priced options submitted together would each see zero priced siblings
+ * and both pass — leaving a product with two priced options (checkout then prices
+ * from the first by sort order and silently drops the second). Reject more than one
+ * priced option per product within the same request. Run AFTER authorizeWrite so
+ * each row's value_details is already the cleaned object.
+ */
+function assertBatchOnePricedOption(rowsIn) {
+  const pricedPerProduct = new Map();
+  for (const row of rowsIn) {
+    if (!row || !('value_details' in row) || !detailsHavePrice(row.value_details)) continue;
+    const pid = row.product_id ?? null;
+    const n = (pricedPerProduct.get(pid) || 0) + 1;
+    pricedPerProduct.set(pid, n);
+    if (n > 1) throw badRequest('Une seule option peut avoir ses propres prix', { code: 'OPTION_DETAILS' });
+  }
+}
+
 function hasFilter(query) {
   return Object.keys(query).some((k) => !['select', 'order', 'limit', 'offset', 'on_conflict', 'columns'].includes(k));
 }
@@ -851,4 +873,4 @@ const RPC_ONLY_WRITE_TABLES = new Set([
   'team_members',
 ]);
 
-export { scopeFilter, respond, preferences, wantsSingle, authorizeWrite, loadEmbeds };
+export { scopeFilter, respond, preferences, wantsSingle, authorizeWrite, loadEmbeds, assertBatchOnePricedOption };
