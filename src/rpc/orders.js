@@ -32,8 +32,11 @@ function maskPhone(phone) {
 }
 
 function projectSecureRow(row, storeCanView) {
-  // Unpaid overage commission hides this order's customer data on every read path.
-  const canView = storeCanView && row.plan_hidden !== true;
+  // Customer data is hidden on every read path when the order is plan-hidden
+  // (unpaid overage commission) or blocked by the subscription quota (spec §7):
+  // a blocked order stays visible as a locked row, but its shopper details are
+  // masked until the account upgrades and the order is released.
+  const canView = storeCanView && row.plan_hidden !== true && row.quota_blocked !== true;
   return {
     id: row.id,
     order_number: row.order_number,
@@ -94,10 +97,11 @@ export function stockDelta(before, after) {
 }
 
 function projectListRow(row, storeCanView) {
-  const canView = storeCanView && row.plan_hidden !== true;
+  const canView = storeCanView && row.plan_hidden !== true && row.quota_blocked !== true;
   return {
     ...projectSecureRow(row, storeCanView),
     plan_hidden: row.plan_hidden === true,
+    quota_blocked: row.quota_blocked === true,
     address: canView ? row.address : null,
     city: row.city,
     client_phone2: canView ? row.client_phone2 : maskPhone(row.client_phone2),

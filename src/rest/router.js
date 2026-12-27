@@ -217,15 +217,21 @@ async function maskPlanHidden(rows, policy, ctx) {
   if (!cols?.length || ctx.isServiceRole || !rows.length || (ctx.userId && (await ctx.isSuperAdmin()))) return rows;
   const ids = rows.map((r) => r.id).filter(Boolean);
   if (!ids.length) return rows;
+  // An order is hidden when its overage commission is unpaid OR it is blocked by the
+  // subscription quota (spec §7); both mask the shopper's customer fields on reads.
   const sql = policy.planMask
-    ? "SELECT order_id AS id FROM public.store_plan_usage WHERE order_id = ANY($1::uuid[]) AND commission_status = 'unpaid'"
-    // A customer is hidden when every one of their non-abandoned orders is unpaid-commission
-    // hidden (same rule as get_store_clients_secure). The `status <> 'abandoned'` clause must
-    // match the RPC: an abandoned order has no store_plan_usage row, so without it such an
-    // order would count as a clean paid order and wrongly un-mask the client.
+    ? `SELECT order_id AS id FROM public.store_plan_usage WHERE order_id = ANY($1::uuid[]) AND commission_status = 'unpaid'
+        UNION SELECT id FROM public.orders WHERE id = ANY($1::uuid[]) AND quota_blocked = true`
+    // A customer is hidden when every one of their non-abandoned orders is hidden (unpaid
+    // commission or quota-blocked) — same rule as get_store_clients_secure. The
+    // `status <> 'abandoned'` clause must match the RPC: an abandoned order has no
+    // store_plan_usage row, so without it such an order would count as a clean paid order
+    // and wrongly un-mask the client.
     : `SELECT c.id FROM unnest($1::uuid[]) AS c(id)
-        WHERE EXISTS (SELECT 1 FROM public.orders o JOIN public.store_plan_usage pu ON pu.order_id = o.id AND pu.commission_status = 'unpaid' WHERE o.client_id = c.id)
+        WHERE EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
+                AND (o.quota_blocked = true OR EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid')))
           AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
+                AND o.quota_blocked IS DISTINCT FROM true
                 AND NOT EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid'))`;
   const hidden = new Set((await ctx.q(sql, [ids])).map((r) => String(r.id)));
   if (!hidden.size) return rows;
