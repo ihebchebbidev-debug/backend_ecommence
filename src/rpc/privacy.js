@@ -134,6 +134,9 @@ export default {
   async privacy_request_export(_args, ctx) {
     ctx.requireAuth();
     if (!ctx.userId) throw forbidden('A user session is required');
+    // R40: data export is reserved to an active paid subscription (Free/expired cannot export).
+    const canExp = await ctx.one('SELECT public.sub_can_export($1) AS ok', [ctx.userId]);
+    if (!canExp || canExp.ok !== true) throw forbidden("L'export de données nécessite un abonnement actif");
     const last = await lastExport(ctx);
     if (last && Date.now() - new Date(last.created_at).getTime() < 86400000) throw badRequest('Un seul export toutes les 24 h');
     const email = await myEmail(ctx);
@@ -158,11 +161,15 @@ export default {
     const req = await ctx.one('SELECT * FROM public.privacy_export_requests WHERE id = $1 AND user_id = $2', [p_request_id, ctx.userId]);
     if (!req) throw forbidden('Export introuvable');
     if (new Date(req.expires_at).getTime() < Date.now()) throw badRequest('Ce lien a expiré, demandez un nouvel export');
+    // R40: an active paid subscription is required at download time too.
+    const canExp = await ctx.one('SELECT public.sub_can_export($1) AS ok', [ctx.userId]);
+    if (!canExp || canExp.ok !== true) throw forbidden("L'export de données nécessite un abonnement actif");
     const profile = await ctx.one('SELECT id, full_name, email, phone, country, created_at FROM public.profiles WHERE id = $1', [ctx.userId]);
     const stores = await ctx.q('SELECT * FROM public.platform_stores WHERE user_id = $1 AND deleted_at IS NULL', [ctx.userId]);
     const ids = stores.map((s) => s.id);
     const products = ids.length ? await ctx.q('SELECT * FROM public.products WHERE store_id = ANY($1::uuid[])', [ids]) : [];
-    const orders = ids.length ? await ctx.q(`SELECT o.*, EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid') AS plan_hidden
+    // R40/T49: never export the details of a quota-blocked order (nor legacy unpaid-commission orders).
+    const orders = ids.length ? await ctx.q(`SELECT o.*, (o.quota_blocked = true OR EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid')) AS plan_hidden
       FROM public.orders o WHERE o.store_id = ANY($1::uuid[]) AND o.deleted_at IS NULL ORDER BY o.created_at`, [ids]).then((rows) => rows.map(({ plan_hidden, ...o }) => (plan_hidden ? { ...o, client_name: null, client_phone: null, client_phone2: null, address: null, notes: null, confirmation_notes: null } : o))) : [];
     await ctx.q('UPDATE public.privacy_export_requests SET downloaded_at = now() WHERE id = $1', [req.id]);
     const strip = (s) => Object.fromEntries(Object.entries(s).filter(([k]) => !/secret|token|password|key/i.test(k)));
