@@ -21,6 +21,14 @@ export const conflict = (m, o) => new ApiError(409, m, { code: '23505', ...o });
 
 /** Map a raw PostgreSQL error onto the PostgREST status codes. */
 export function fromPgError(err) {
+  // The subscription quota trigger (orders_sub_quota) rejects a new order when the account has reached
+  // its blocked-order limit (spec §7). Surface a clear, stable envelope instead of the raw exception,
+  // so every order-creation path (public checkout, seller, phone app) shows a graceful message.
+  if (err.code === 'P0Q01') {
+    return new ApiError(409, 'Cette boutique ne peut pas accepter de nouvelles commandes pour le moment. Merci de réessayer plus tard.', {
+      code: 'ORDER_QUOTA_REJECTED', hint: err.hint || null,
+    });
+  }
   const map = { '23505': 409, '23503': 409, '23514': 400, '22P02': 400, '42501': 403, '42703': 400, '42P01': 404 };
   const status = map[err.code] || 400;
   return new ApiError(status, err.message, {
