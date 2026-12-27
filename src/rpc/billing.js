@@ -1,13 +1,16 @@
 // Plans & Billing — spec 3.10
 import { forbidden, badRequest } from '../lib/errors.js';
 
-const PLAN_CODES = ['essentiel', 'expansion', 'performance', 'prestige'];
+// The paid plans an admin can force onto an account (spec §1). Free is the default / expiry state and
+// is never force-set. Must match db/plan_catalog and src/lib/subscriptionCatalog.ts.
+const ADMIN_PLAN_CODES = ['starter', 'pro', 'business', 'business_plus', 'enterprise'];
 async function requireSuperAdmin(ctx) {
   ctx.requireAuth();
   if (!(await ctx.isSuperAdmin())) throw forbidden('Super admin access required');
 }
 
-// Plans are billing-only (Essentiel/Expansion/Performance/Prestige): features and counts are never gated by plan.
+// Plans are billing-only (spec: six official plans): features are never gated by plan, only order
+// counts and store/user limits are enforced (by the subscription engine's triggers).
 export const ALL_PLANS_UNLOCKED = true;
 
 // Exchange rates change at most daily (auto refresh ~23h; manual override is rare).
@@ -153,27 +156,17 @@ export default {
     return row?.v ?? null;
   },
 
-  /** plan_overview(p_store_id) → billing dashboard numbers (quota, usage, commissions, history). */
+  /**
+   * plan_overview(p_store_id) — DEPRECATED alias. The legacy commission/overage overview was retired
+   * with the old plan_billing engine; this now returns the unified account_subscription_state so any
+   * un-migrated caller keeps working. New code must call account_subscription_state directly.
+   */
   async plan_overview({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
-    const row = await ctx.one('SELECT public.plan_overview($1) AS v', [p_store_id]);
+    const row = await ctx.one('SELECT public.account_subscription_state($1) AS v', [p_store_id]);
     return row?.v ?? null;
   },
 
-  /** plan_switch(p_store_id, p_plan_code, p_billing_cycle) — one-click change until payment APIs exist. */
-  async plan_switch({ p_store_id, p_plan_code, p_billing_cycle }, ctx) {
-    await ctx.assertStoreAccess(p_store_id, ['owner', 'admin']);
-    const code = String(p_plan_code || '');
-    const cycle = String(p_billing_cycle || 'monthly');
-    if (!['essentiel', 'expansion', 'performance', 'prestige'].includes(code)) throw badRequest('Invalid plan');
-    if (!['monthly', 'annual'].includes(cycle)) throw badRequest('Invalid billing cycle');
-    return ctx.tx(async (t) => {
-      await t.one('SELECT public.plan_switch($1, $2, $3)', [p_store_id, code, cycle]);
-      const row = await t.one('SELECT public.plan_overview($1) AS v', [p_store_id]);
-      if (!row?.v) throw badRequest('Plan overview unavailable');
-      return row.v;
-    });
-  },
   /** plan_allows(p_store_id, p_feature_key) → boolean */
   async plan_allows({ p_store_id, p_feature_key }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
@@ -316,8 +309,9 @@ export default {
     return rate;
   },
 
-  // ── Platform admin: shop plans, commissions and the exchange rate ──────────
-  /** admin_plan_shops(p_search?) → every shop with its plan, usage and unpaid commissions. */
+  // ── Platform admin: shop plans, quota corrections and the exchange rate ──────────
+  /** admin_plan_shops(p_search?) → every shop with its unified subscription state (plan, order-count
+   *  usage, blocked orders, store/user limits, scheduled change). Super-admin only. */
   async admin_plan_shops({ p_search } = {}, ctx) {
     await requireSuperAdmin(ctx);
     const search = String(p_search || '').trim();
@@ -326,54 +320,52 @@ export default {
         WHERE ($1 = '' OR s.store_name ILIKE '%' || $1 || '%' OR p.email ILIKE '%' || $1 || '%')
         ORDER BY s.created_at DESC NULLS LAST LIMIT 100`, [search]);
     if (!shops.length) return [];
-    // plan_overview() for every shop in a single round-trip (was one transaction
-    // per shop — up to 100 pooled-connection checkouts against a pool of 10).
+    // One unified state per shop in a single round-trip (sub_state ticks each account idempotently).
     const ids = shops.map((s) => s.id);
-    const rows = await ctx.tx((t) => t.q(
-      'SELECT id, public.plan_overview(id) AS v FROM unnest($1::uuid[]) AS id', [ids]));
+    const rows = await ctx.q('SELECT id, public.account_subscription_state(id) AS v FROM unnest($1::uuid[]) AS id', [ids]);
     const byId = new Map(rows.map((r) => [r.id, r.v]));
-    return shops.map((s) => ({ store_id: s.id, name: s.name, email: s.email, overview: byId.get(s.id) ?? null }));
+    return shops.map((s) => ({ store_id: s.id, name: s.name, email: s.email, state: byId.get(s.id) ?? null }));
   },
 
-  /** admin_plan_set(p_store_id, p_plan_code, p_billing_cycle) — applies immediately, including downgrades. */
+  /** admin_plan_set(p_store_id, p_plan_code, p_billing_cycle) — force a paid plan onto the account now
+   *  (fresh period), supersede any scheduled change, release blocked orders that fit, and audit it. */
   async admin_plan_set({ p_store_id, p_plan_code, p_billing_cycle }, ctx) {
     await requireSuperAdmin(ctx);
     const code = String(p_plan_code || '');
-    const cycle = code === 'essentiel' ? 'monthly' : String(p_billing_cycle || 'monthly');
-    if (!PLAN_CODES.includes(code)) throw badRequest('Invalid plan');
+    const cycle = String(p_billing_cycle || 'monthly');
+    if (!ADMIN_PLAN_CODES.includes(code)) throw badRequest('Invalid plan');
     if (!['monthly', 'annual'].includes(cycle)) throw badRequest('Invalid billing cycle');
+    const acct = await ctx.one('SELECT public.sub_store_account($1) AS a', [p_store_id]);
+    if (!acct?.a) throw badRequest('No account for this store');
     await ctx.tx(async (t) => {
-      await t.one('SELECT public.plan_refresh($1)', [p_store_id]);
-      // Clear any paid period so plan_switch applies a downgrade now instead of scheduling it.
-      await t.q('UPDATE public.store_plan_state SET period_end = NULL, pending_plan_code = NULL WHERE store_id = $1', [p_store_id]);
-      await t.one('SELECT public.plan_switch($1, $2, $3)', [p_store_id, code, cycle]);
-      await t.q(`INSERT INTO public.store_plan_events (store_id, kind, details) VALUES ($1, 'admin_plan_set', $2)`,
-        [p_store_id, { to: code, cycle, by: ctx.userId }]);
+      await t.one('SELECT public.sub_tick($1) AS v', [acct.a]);
+      // Drop any end-of-period scheduled change so sub_tick cannot re-apply it over this override.
+      await t.q(`UPDATE public.subscription_operations SET status = 'superseded', applied_at = now()
+                   WHERE account_id = $1 AND status = 'scheduled'`, [acct.a]);
+      await t.one('SELECT public.sub_start_period($1, $2, $3, now(), 0, now()) AS v', [acct.a, code, cycle]);
+      await t.one('SELECT public.sub_open_blocked($1, now()) AS v', [acct.a]);
+      await t.q(`SELECT public.sub_event($1, 'admin_plan_set', $2::jsonb)`, [acct.a, JSON.stringify({ to: code, cycle, by: ctx.userId })]);
       await t.q(`INSERT INTO public.admin_audit_logs (action, performed_by, target_store_id, details) VALUES ('PLAN_SET', $1, $2, $3)`,
         [ctx.userId, p_store_id, { plan: code, cycle }]);
     });
-    const row = await ctx.one('SELECT public.plan_overview($1) AS v', [p_store_id]);
+    const row = await ctx.one('SELECT public.account_subscription_state($1) AS v', [p_store_id]);
     return row?.v ?? null;
   },
 
-  /** admin_commission_adjust(p_store_id, p_action, p_reason) — mark every unpaid commission 'paid' or 'cancelled' (waived). */
-  async admin_commission_adjust({ p_store_id, p_action, p_reason }, ctx) {
+  /** admin_quota_adjust(p_store_id, p_delta, p_reason) — correct the current cycle's order allowance
+   *  (e.g. grant extra orders after a support case), releasing blocked orders that now fit. Audited. */
+  async admin_quota_adjust({ p_store_id, p_delta, p_reason }, ctx) {
     await requireSuperAdmin(ctx);
-    const action = String(p_action || '');
-    if (!['paid', 'cancelled'].includes(action)) throw badRequest('Invalid action');
+    const delta = Math.trunc(Number(p_delta));
+    if (!Number.isFinite(delta) || delta === 0) throw badRequest('p_delta must be a non-zero integer');
     const reason = String(p_reason || '').trim().slice(0, 300);
     if (!reason) throw badRequest('A reason is required');
-    const res = await ctx.tx(async (t) => {
-      const rows = await t.q(`UPDATE public.store_plan_usage SET commission_status = $2, resolved_at = now()
-        WHERE store_id = $1 AND commission_status = 'unpaid' RETURNING commission_usd`, [p_store_id, action]);
-      const total = rows.reduce((a, r) => a + Number(r.commission_usd || 0), 0);
-      await t.q(`INSERT INTO public.store_plan_events (store_id, kind, details) VALUES ($1, $2, $3)`,
-        [p_store_id, action === 'paid' ? 'commission_paid' : 'commission_waived', { orders: rows.length, amount_usd: total, reason }]);
-      await t.q(`INSERT INTO public.admin_audit_logs (action, performed_by, target_store_id, details) VALUES ($1, $2, $3, $4)`,
-        [action === 'paid' ? 'COMMISSION_PAID' : 'COMMISSION_WAIVED', ctx.userId, p_store_id, { orders: rows.length, amount_usd: total, reason }]);
-      return { orders: rows.length, amount_usd: total };
-    });
-    return res;
+    const acct = await ctx.one('SELECT public.sub_store_account($1) AS a', [p_store_id]);
+    if (!acct?.a) throw badRequest('No account for this store');
+    const res = await ctx.one('SELECT public.sub_admin_adjust_quota($1, $2, $3, $4) AS v', [acct.a, delta, ctx.userId, reason]);
+    await ctx.q(`INSERT INTO public.admin_audit_logs (action, performed_by, target_store_id, details) VALUES ('QUOTA_ADJUST', $1, $2, $3)`,
+      [ctx.userId, p_store_id, { delta, reason }]);
+    return res?.v ?? null;
   },
 
   /** admin_exchange_rate_set(p_rate) — manual USD→TND rate; null/0 removes it so the daily rate applies. */
