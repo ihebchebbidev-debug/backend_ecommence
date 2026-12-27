@@ -26,6 +26,7 @@ import { startExperimentWorker } from './lib/experimentWorker.js';
 import { startMessengerWorker } from './lib/messengerStore.js';
 import { checkUnsubscribeToken } from './lib/marketing.js';
 import { startAccountErasureWorker } from './lib/accountErasure.js';
+import { startSubscriptionWorker } from './lib/subscriptionWorker.js';
 
 const log = createLogger('server');
 
@@ -216,6 +217,9 @@ if (isMain) {
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
   startMessengerWorker(log);
   startAccountErasureWorker(log);
+  // Subscription lifecycle & retention: expire/renew inactive accounts, send 30-day deletion warnings,
+  // and perform due retention deletions (soft-close + name reservation). Hourly by default.
+  startSubscriptionWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log, workerMs('SUBSCRIPTION_WORKER_MS', 3600000));
   server.listen(config.port, () => {
     log.info('listening', { url: `http://localhost:${config.port}`, env: config.env, autoSchema: config.autoSchema });
   });
