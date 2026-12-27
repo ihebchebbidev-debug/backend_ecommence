@@ -14,6 +14,10 @@ const CREATE_TABLE = /CREATE TABLE IF NOT EXISTS\s+([a-z_]+)\.([a-z0-9_]+)\s*\((
 
 /** Split a CREATE TABLE body into top-level definition lines (paren aware). */
 function splitDefs(body) {
+  // Strip SQL line comments first: a comment can contain commas (e.g.
+  // "-- once true, never returns to free (§2)") that would otherwise be split
+  // into bogus "column" definitions and corrupt the expected schema.
+  body = body.replace(/--[^\n]*/g, '');
   const parts = [];
   let depth = 0;
   let current = '';

@@ -48,16 +48,23 @@ export const policies = {
   store_loyalty_accounts: denied(),
   store_loyalty_ledger: denied(),
   commerce_attempts: denied(),
-  crm_calls: store({ writePermission: 'canManageCustomers' }),
+  // crm_calls duplicates shopper name/phone/notes; the billing lock and the
+  // view_customer_data permission must hide it just like orders/clients (lockMask).
+  crm_calls: store({ writePermission: 'canManageCustomers', lockMask: ['customer_name', 'phone', 'notes'] }),
   delivery_integration_secrets: denied(),
-  delivery_shipments: store({ writeRoles: ['owner', 'admin', 'manager'], writePermission: 'canManageOrders' }),
+  // shipment_payload/provider_response carry the shopper's address & phone; mask them
+  // under the same customer-data lock as orders so a locked/forbidden caller can't read PII.
+  delivery_shipments: store({ writeRoles: ['owner', 'admin', 'manager'], writePermission: 'canManageOrders', lockMask: ['shipment_payload', 'provider_response'] }),
   delivery_tracking_events: store({ writeRoles: ['owner', 'admin', 'manager'], writePermission: 'canManageOrders' }),
   finance_fixed_items: store({ writePermission: 'canViewAnalytics' }),
   invoices: store({ writePermission: 'canManagePayments' }),
   // Per-shop fraud lists; rows without store_id are legacy platform entries (admin only).
   ip_blacklist: store({ writePermission: 'canManageSettings' }),
   phone_blacklist: store({ writePermission: 'canManageSettings' }),
-  orders: store({ writeRoles: ['owner', 'admin', 'manager', 'seller', 'support'], writePermission: 'canManageOrders', planMask: ['client_name', 'client_phone', 'client_phone2', 'address', 'notes', 'confirmation_notes'] }), // Public checkout must use validated create_public_order.
+  // quota_blocked / is_test are stamped by the subscription trigger (sub_register_order);
+  // a client must never set them, or it could flip a blocked order live or hide an order
+  // from quota counting. Not even a super admin writes them over REST.
+  orders: store({ writeRoles: ['owner', 'admin', 'manager', 'seller', 'support'], writePermission: 'canManageOrders', planMask: ['client_name', 'client_phone', 'client_phone2', 'address', 'notes', 'confirmation_notes'], protectedColumns: ['quota_blocked', 'is_test'] }), // Public checkout must use validated create_public_order.
   products: store({ publicRead: true, publicHidden: ['cost', 'delivery_cost'], writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
   product_bundles: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),
   product_options: store({ storeColumn: null, parent: { table: 'products', column: 'product_id' }, publicRead: true, writeRoles: ['owner', 'admin', 'manager', 'seller'], writePermission: 'canManageProducts' }),

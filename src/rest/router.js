@@ -248,7 +248,10 @@ async function maskPlanHidden(rows, policy, ctx) {
 // PII on orders/clients. The generic REST read/write-return path must apply the same
 // mask per row's store, or a member could read the very data the lock is meant to hide.
 async function maskLockedCustomerData(rows, policy, ctx, table) {
-  const cols = policy.planMask || policy.planMaskClients;
+  // lockMask: tables (crm_calls, delivery_shipments) that duplicate customer PII but
+  // are not orders/clients, so they carry no plan/quota mask — the billing lock and the
+  // view_customer_data permission must still hide their PII the same way.
+  const cols = policy.planMask || policy.planMaskClients || policy.lockMask;
   if (!cols?.length || !ctx.userId || ctx.isServiceRole || !rows.length || !table) return rows;
   if (await ctx.isSuperAdmin()) return rows;
   // Resolve each row's store. RETURNING * (writes/deletes) already carries store_id;
@@ -316,7 +319,7 @@ async function assertFiltersReadable(ctx, policy, built) {
   // (e.g. listing a known phone's orders), but pattern/range/order probing is an
   // oracle that recovers the hidden value, so block only those.
   if (superAdmin || !fuzzy?.size) return;
-  const masked = new Set([...(policy.planMask || []), ...(policy.planMaskClients || [])]);
+  const masked = new Set([...(policy.planMask || []), ...(policy.planMaskClients || []), ...(policy.lockMask || [])]);
   if (!masked.size) return;
   for (const c of fuzzy) if (masked.has(c)) throw forbidden(`cannot pattern-match or order by "${c}"`);
 }
@@ -638,6 +641,10 @@ restRouter.delete(
     if (!hasFilter(req.query)) throw badRequest('DELETE requires a WHERE clause', { code: 'PGRST109' });
 
     const scope = await scopeFilter(ctx, table, policy, 'delete', req.query);
+    // scopeFilter enforces row scope and write roles/permission, but the RPC-only
+    // and scope-denied guards live in authorizeWrite — without this call a DELETE
+    // could remove rows (e.g. team_members) that must only change through an audited RPC.
+    await authorizeWrite(ctx, table, policy, undefined, 'delete', req.query);
     const params = [...scope.params];
     const built = buildQuery(req.query, { params, extraWhere: scope.where });
     await assertFiltersReadable(ctx, policy, built);
