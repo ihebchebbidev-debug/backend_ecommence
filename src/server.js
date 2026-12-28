@@ -14,6 +14,7 @@ import { authRouter } from './auth/router.js';
 import { supportRouter } from './support/router.js';
 import { storageRouter } from './storage/router.js';
 import { functionsRouter } from './functions/index.js';
+import { mcpRouter } from './mcp/server.js';
 import { attachRealtime } from './realtime/server.js';
 import { autoMigrate } from './db/autoMigrate.js';
 import { seed } from './db/seed.js';
@@ -151,6 +152,8 @@ app.use('/rest/v1/rpc', rejectBadJwt, rpcRouter);
 app.use('/rest/v1', rejectBadJwt, restRouter);
 app.use('/storage/v1', storageRouter);
 app.use('/functions/v1', functionsRouter);
+// Remote MCP endpoint — its own per-shop token auth (does not use the Supabase-style session).
+app.use('/mcp', mcpRouter);
 
 app.use((_req, res) => res.status(404).json({ message: 'Not Found', code: '404', details: null, hint: null }));
 app.use(errorHandler);

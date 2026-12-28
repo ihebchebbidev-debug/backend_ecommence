@@ -201,6 +201,8 @@ export const policies = {
   store_messenger_messages: denied(),
   store_messenger_webhook_inbox: denied(),
   store_messenger_unsent: denied(),
+  // MCP access tokens are secrets (hashes); managed only via the mcp_* RPCs, never over generic REST.
+  mcp_access_tokens: denied(),
 };
 
 export function policyFor(table) {

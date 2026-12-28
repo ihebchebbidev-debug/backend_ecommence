@@ -19,6 +19,7 @@
     "test:human": "node --test --test-force-exit tests/humanCheck.test.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
