@@ -52,7 +52,7 @@ export const TOOLS = [
     inputSchema: {},
     async handler(_args, { ctx, storeId }) {
       const row = await ctx.one(
-        'SELECT id, name, slug, currency, status, created_at FROM public.platform_stores WHERE id = $1',
+        'SELECT id, store_name AS name, slug, currency, status, created_at FROM public.platform_stores WHERE id = $1',
         [storeId],
       );
       return row || null;
