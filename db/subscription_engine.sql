@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS public.subscription_operations (
   plan_code      text NOT NULL,
   billing_cycle  text NOT NULL,
   amount_ttc     numeric NOT NULL,
-  status         text NOT NULL,                 -- applied | scheduled | review
+  status         text NOT NULL,                 -- applied | scheduled | review | superseded
   effective_at   timestamptz,
   applied_at     timestamptz,
   invoice_number text,
@@ -235,6 +235,11 @@ BEGIN
     blocked_limit = pl.blocked_limit, max_stores = pl.max_stores, max_users = pl.max_users, priority_support = pl.priority_support,
     pending_plan_code = NULL, pending_cycle = NULL, updated_at = p_now
   WHERE account_id = p_account;
+  -- Starting a fresh period supersedes any change still waiting in the queue. Callers that are applying
+  -- a scheduled op (sub_tick) re-mark that one 'applied' right after this call, so only genuinely stale
+  -- operations are left 'superseded' and a new period never carries a dangling pending change.
+  UPDATE public.subscription_operations SET status = 'superseded', applied_at = p_now
+   WHERE account_id = p_account AND status = 'scheduled';
   UPDATE public.account_retention SET cancelled_at = p_now, updated_at = p_now
    WHERE account_id = p_account AND deleted_at IS NULL AND cancelled_at IS NULL;
   PERFORM public.sub_event(p_account, 'period_started', jsonb_build_object('plan', pl.code, 'cycle', cyc, 'start', ps, 'end', pe));
@@ -399,7 +404,10 @@ BEGIN
     kind := CASE WHEN cyc <> s.billing_cycle THEN 'cycle_change' WHEN pl.code = s.plan_code THEN 'renewal' ELSE 'downgrade' END;
     amount := public.sub_price(pl.code, cyc); eff := s.period_end;
     avail := pl.orders_per_cycle; bonus := CASE WHEN cyc = 'annual' THEN pl.annual_bonus ELSE 0 END;
-    IF EXISTS (SELECT 1 FROM public.subscription_operations WHERE account_id = p_account AND status = 'scheduled') THEN reason := 'change_already_scheduled'; END IF;
+    -- A downgrade / cycle change to a plan the account no longer fits (too many shops or seats) cannot be
+    -- started: close the excess first (renewal of the current plan is never blocked for its own limits).
+    IF kind <> 'renewal' AND NOT fits THEN reason := 'limits_exceeded';
+    ELSIF EXISTS (SELECT 1 FROM public.subscription_operations WHERE account_id = p_account AND status = 'scheduled') THEN reason := 'change_already_scheduled'; END IF;
   END IF;
   opened := least(blocked, avail + bonus);
   RETURN jsonb_build_object(
@@ -452,7 +460,11 @@ BEGIN
       annual_bonus_total = annual_bonus_total + CASE WHEN billing_cycle = 'annual' THEN greatest(pl.annual_bonus - plan_bonus, 0) ELSE 0 END,
       plan_bonus = CASE WHEN billing_cycle = 'annual' THEN greatest(pl.annual_bonus, plan_bonus) ELSE 0 END,
       blocked_limit = pl.blocked_limit, max_stores = pl.max_stores, max_users = pl.max_users, priority_support = pl.priority_support,
+      pending_plan_code = NULL, pending_cycle = NULL,
       updated_at = p_now WHERE account_id = p_account;
+    -- An immediate upgrade overrides any downgrade/cycle change still scheduled for the period end.
+    UPDATE public.subscription_operations SET status = 'superseded', applied_at = p_now
+     WHERE account_id = p_account AND status = 'scheduled';
     st := 'applied'; eff := p_now;
   ELSE
     st := 'scheduled'; eff := s.period_end;
@@ -508,7 +520,7 @@ BEGIN
   IF s.status = 'expired' THEN alerts := alerts || '"expired"'::jsonb; END IF;
   IF blocked >= lim THEN alerts := alerts || '"blocked_limit_reached"'::jsonb;
   ELSIF m + b = 0 AND s.status <> 'expired' THEN alerts := alerts || '"quota_exhausted"'::jsonb;
-  ELSIF s.status <> 'expired' AND quota > 0 AND (m + b)::numeric <= quota * 0.2 THEN alerts := alerts || '"quota_low"'::jsonb; END IF;
+  ELSIF s.status <> 'expired' AND quota > 0 AND m::numeric <= quota * 0.2 THEN alerts := alerts || '"quota_low"'::jsonb; END IF;
   IF stores > (t->>'max_stores')::int OR users > (t->>'max_users')::int THEN alerts := alerts || '"limits_exceeded"'::jsonb; END IF;
   IF op.id IS NOT NULL AND NOT public.sub_fits_plan(p_account, op.plan_code) THEN alerts := alerts || '"scheduled_change_needs_limits"'::jsonb; END IF;
   RETURN jsonb_build_object(

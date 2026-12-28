@@ -69,7 +69,10 @@ DECLARE kind text; payload jsonb; changed int; old_holds boolean; new_holds bool
   consumed text[] := ARRAY['shipped','transit','in_transit','delivered'];
 BEGIN
   IF NEW.status = 'abandoned' THEN RETURN NEW; END IF;
-  IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND OLD.status = 'abandoned') THEN kind := 'order_created';
+  -- A blocked order (subscription quota) is invisible to the shop: no alert until it is opened,
+  -- and opening it is announced as a new order.
+  IF coalesce((to_jsonb(NEW)->>'quota_blocked')::boolean, false) THEN RETURN NEW; END IF;
+  IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND OLD.status = 'abandoned') OR (TG_OP = 'UPDATE' AND coalesce((to_jsonb(OLD)->>'quota_blocked')::boolean, false)) THEN kind := 'order_created';
   ELSIF NEW.status IN ('cancelled','canceled') AND OLD.status IS DISTINCT FROM NEW.status THEN kind := 'order_cancelled';
   END IF;
   payload := jsonb_build_object('order_number',NEW.order_number);
@@ -82,9 +85,14 @@ BEGIN
   -- Moving an unshipped order to the trash also gives its stock back, and restoring it takes
   -- the stock again; trashing a shipped/delivered order changes nothing (the goods are gone).
   IF TG_OP = 'UPDATE' AND NEW.merchandise_subtotal IS NOT NULL AND coalesce(OLD.status,'') <> 'abandoned'
-     AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.deleted_at IS DISTINCT FROM OLD.deleted_at) THEN
-    old_holds := NOT (coalesce(OLD.status,'') = ANY(releasing)) AND (OLD.deleted_at IS NULL OR coalesce(OLD.status,'') = ANY(consumed));
-    new_holds := NOT (coalesce(NEW.status,'') = ANY(releasing)) AND (NEW.deleted_at IS NULL OR coalesce(NEW.status,'') = ANY(consumed));
+     AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.deleted_at IS DISTINCT FROM OLD.deleted_at
+          OR coalesce((to_jsonb(OLD)->>'quota_blocked')::boolean, false) IS DISTINCT FROM coalesce((to_jsonb(NEW)->>'quota_blocked')::boolean, false)) THEN
+    -- A quota-blocked order holds nothing (it is invisible and reserved no stock/coupon at placement);
+    -- opening it (quota_blocked true->false) re-takes stock and the coupon exactly once, like a restore.
+    old_holds := NOT coalesce((to_jsonb(OLD)->>'quota_blocked')::boolean, false)
+      AND NOT (coalesce(OLD.status,'') = ANY(releasing)) AND (OLD.deleted_at IS NULL OR coalesce(OLD.status,'') = ANY(consumed));
+    new_holds := NOT coalesce((to_jsonb(NEW)->>'quota_blocked')::boolean, false)
+      AND NOT (coalesce(NEW.status,'') = ANY(releasing)) AND (NEW.deleted_at IS NULL OR coalesce(NEW.status,'') = ANY(consumed));
     IF old_holds AND NOT new_holds THEN
       INSERT INTO public.order_stock_state(order_id, released) VALUES (NEW.id, true)
       ON CONFLICT (order_id) DO UPDATE SET released = true, updated_at = now() WHERE public.order_stock_state.released = false;

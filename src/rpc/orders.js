@@ -565,7 +565,7 @@ export default {
         payment_provider=$18,address=$19,city=$20,region=$21,merchandise_subtotal=$22,discount_amount=$23,
         coupon_code=$24,checkout_request_id=$25,checkout_fingerprint=$26,notes=$27,client_ip=$28,checkout_answers=$29,
         -- The purchase happens now (lists, reports, ad events); a capture the seller trashed comes back as a real order.
-        created_at=now(),deleted_at=NULL,updated_at=now() WHERE store_id=$1 AND id=$30 AND status='abandoned' RETURNING id,order_number,amount`, [...orderValues, abandoned.id]) : await t.one(
+        created_at=now(),deleted_at=NULL,updated_at=now() WHERE store_id=$1 AND id=$30 AND status='abandoned' RETURNING id,order_number,amount,quota_blocked`, [...orderValues, abandoned.id]) : await t.one(
         `INSERT INTO public.orders (
            store_id, order_number, client_id, client_name, client_phone, client_phone2,
            product_id, product_name, quantity, amount, delivery_fee, currency, status,
@@ -573,7 +573,7 @@ export default {
            payment_provider, address, city, region, merchandise_subtotal, discount_amount,
            coupon_code, checkout_request_id, checkout_fingerprint, notes, client_ip, checkout_answers, created_at, updated_at
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending',$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29, now(), now())
-         RETURNING id, order_number, amount`,
+         RETURNING id, order_number, amount, quota_blocked`,
         orderValues,
       );
 
@@ -596,10 +596,14 @@ export default {
         );
       }
 
-      // Reserve finite inventory (rows already locked by priceCheckout).
+      // Reserve finite inventory (rows already locked by priceCheckout). A quota-blocked order is
+      // invisible to the shop and may never open, so it must not hold stock yet: record it as released
+      // and let the commerce trigger take the stock the moment the order is opened (quota_blocked->false).
+      const quotaBlocked = order.quota_blocked === true;
       for (const { product, required } of quote.stock.values()) {
-        if (product.stock != null) await t.q('UPDATE public.products SET stock = stock - $2 WHERE id = $1', [product.id, required]);
+        if (product.stock != null && !quotaBlocked) await t.q('UPDATE public.products SET stock = stock - $2 WHERE id = $1', [product.id, required]);
       }
+      if (quotaBlocked) await t.q('INSERT INTO public.order_stock_state (order_id, released) VALUES ($1, true) ON CONFLICT (order_id) DO NOTHING', [order.id]);
 
       // Immutable snapshot of the shop offers applied, plus upsell performance counters.
       if (quote.offers.length) {
@@ -610,11 +614,20 @@ export default {
       }
 
       if (quote.coupon) {
-        await t.q('UPDATE public.coupons SET used_count = used_count + 1 WHERE id = $1', [quote.coupon.id]);
-        await t.q(
-          'INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount) VALUES ($1,$2,$3,$4,$5)',
-          [order.id, quote.coupon.id, p_store_id, code, quote.discount],
-        );
+        // Same rule as stock: a quota-blocked order records the redemption as released and does not
+        // burn the coupon until the order opens (the commerce trigger re-takes it then).
+        if (quotaBlocked) {
+          await t.q(
+            'INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount, released) VALUES ($1,$2,$3,$4,$5, true)',
+            [order.id, quote.coupon.id, p_store_id, code, quote.discount],
+          );
+        } else {
+          await t.q('UPDATE public.coupons SET used_count = used_count + 1 WHERE id = $1', [quote.coupon.id]);
+          await t.q(
+            'INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount) VALUES ($1,$2,$3,$4,$5)',
+            [order.id, quote.coupon.id, p_store_id, code, quote.discount],
+          );
+        }
       }
 
       return [{ order_id: order.id, order_number: order.order_number, total: order.amount }];

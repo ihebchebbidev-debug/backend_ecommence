@@ -52,15 +52,18 @@ function summary(quote) {
   };
 }
 
-async function writeItems(t, orderId, quote, currency) {
+async function writeItems(t, orderId, quote, currency, quotaBlocked = false) {
   for (const r of quote.rows) {
     await t.q(`INSERT INTO public.order_items (order_id, product_id, product_name, bundle_id, bundle_name, bundle_label, bundle_price, bundle_quantity, quantity, unit_price, line_total, delivery_fee, discount_amount)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
       [orderId, r.product.id, r.product.name, r.bundle?.id || null, r.bundle?.name || null, r.bundle?.label || null, r.bundlePrice, r.bundle?.quantity || null, r.qty, r.unitPrice, r.lineTotal, r.deliveryFee, major(r.discountMinor, currency)]);
   }
+  // A quota-blocked order is invisible and may never open, so it must not hold stock yet: mark it
+  // released and let the commerce trigger take the stock when the order opens (quota_blocked->false).
   for (const { product, required } of quote.stock.values()) {
-    if (product.stock != null) await t.q('UPDATE public.products SET stock = stock - $2 WHERE id = $1', [product.id, required]);
+    if (product.stock != null && !quotaBlocked) await t.q('UPDATE public.products SET stock = stock - $2 WHERE id = $1', [product.id, required]);
   }
+  if (quotaBlocked) await t.q('INSERT INTO public.order_stock_state (order_id, released) VALUES ($1, true) ON CONFLICT (order_id) DO NOTHING', [orderId]);
   await t.q('UPDATE public.orders SET offer_discount=$2, offer_snapshot=$3::jsonb WHERE id=$1', [orderId, quote.offerDiscount, JSON.stringify(quote.offers)]);
 }
 
@@ -97,14 +100,19 @@ export default {
       const first = quote.rows[0];
       const order = await t.one(`INSERT INTO public.orders (store_id, order_number, client_id, client_name, client_phone, product_id, product_name, quantity, amount, delivery_fee, currency, status,
           bundle_id, bundle_name, bundle_label, bundle_price, bundle_quantity, payment_provider, address, city, merchandise_subtotal, discount_amount, coupon_code, notes, created_at, updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending',$12,$13,$14,$15,$16,'manual',$17,$18,$19,$20,$21,$22, now(), now()) RETURNING id, order_number, amount`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending',$12,$13,$14,$15,$16,'manual',$17,$18,$19,$20,$21,$22, now(), now()) RETURNING id, order_number, amount, quota_blocked`,
         [actor.storeId, String(seq.next_val).padStart(5, '0'), client.id, customer.name, customer.phone, first.product.id, first.product.name, first.qty, quote.total, quote.delivery, currency,
           first.bundle?.id || null, first.bundle?.name || null, first.bundle?.label || null, first.bundlePrice, first.bundle?.quantity || null,
           customer.address, customer.city, quote.subtotal, quote.discount, quote.coupon ? code : null, customer.notes]);
-      await writeItems(t, order.id, quote, currency);
+      const quotaBlocked = order.quota_blocked === true;
+      await writeItems(t, order.id, quote, currency, quotaBlocked);
       if (quote.coupon) {
-        await t.q('UPDATE public.coupons SET used_count = used_count + 1 WHERE id = $1', [quote.coupon.id]);
-        await t.q('INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount) VALUES ($1,$2,$3,$4,$5)', [order.id, quote.coupon.id, actor.storeId, code, quote.discount]);
+        if (quotaBlocked) {
+          await t.q('INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount, released) VALUES ($1,$2,$3,$4,$5, true)', [order.id, quote.coupon.id, actor.storeId, code, quote.discount]);
+        } else {
+          await t.q('UPDATE public.coupons SET used_count = used_count + 1 WHERE id = $1', [quote.coupon.id]);
+          await t.q('INSERT INTO public.coupon_redemptions (order_id, coupon_id, store_id, code, discount_amount) VALUES ($1,$2,$3,$4,$5)', [order.id, quote.coupon.id, actor.storeId, code, quote.discount]);
+        }
       }
       return { order_id: order.id, order_number: order.order_number, total: Number(order.amount) };
     }));
