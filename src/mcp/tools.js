@@ -12,7 +12,7 @@ const idem = () => crypto.randomUUID();
 // ---- reusable input shapes -------------------------------------------------
 const itemShape = z.object({
   product_id: z.string().describe('Product id'),
-  quantity: z.number().int().min(1).max(1000).optional().describe('Quantity (for a plain product)'),
+  quantity: z.number().int().min(1).max(1000).default(1).describe('Quantity, or number of bundles when bundle_id is given'),
   bundle_id: z.string().optional().describe('Bundle id, if ordering a bundle'),
   option_values: z.record(z.string(), z.any()).optional().describe('Chosen product option values'),
 });
@@ -25,9 +25,9 @@ const customerShape = z.object({
 });
 const couponShape = z.object({
   code: z.string(),
-  type: z.string().optional().describe("'percentage' or 'fixed'"),
-  value: z.number().optional(),
-  active: z.boolean().optional(),
+  type: z.enum(['percentage', 'fixed']),
+  value: z.number().positive().describe('Percent (max 100) or fixed amount'),
+  active: z.boolean().default(true),
   min_order_amount: z.number().optional(),
   starts_at: z.string().optional(),
   expires_at: z.string().optional(),
@@ -143,7 +143,7 @@ export const TOOLS = [
     description: 'This shop\'s discount coupons.',
     kind: 'rpc',
     rpc: 'list_store_coupons',
-    inputSchema: { limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().min(0).optional() },
+    inputSchema: { limit: z.number().int().min(1).max(100).optional(), offset: z.number().int().min(0).optional() },
     build: (a, { storeId }) => ({ p_store_id: storeId, p_limit: a.limit ?? 50, p_offset: a.offset ?? 0 }),
   },
 
@@ -231,7 +231,7 @@ export const TOOLS = [
   {
     name: 'save_coupon',
     title: 'Create or update a coupon',
-    description: 'Create a new coupon (omit coupon_id) or update one (give coupon_id). coupon = { code, type: percentage|fixed, value, active, min_order_amount?, starts_at?, expires_at?, max_uses? }.',
+    description: 'Create a new coupon (omit coupon_id) or update one (give coupon_id). An update replaces every field, so send the full coupon. coupon = { code, type: percentage|fixed, value, active, min_order_amount?, starts_at?, expires_at?, max_uses? }.',
     kind: 'rpc',
     rpc: 'save_store_coupon',
     inputSchema: { coupon: couponShape, coupon_id: z.string().optional() },
@@ -249,21 +249,34 @@ export const TOOLS = [
   {
     name: 'save_product_options',
     title: 'Save product options',
-    description: 'Set a product\'s category and its option groups (e.g. size, color), including per-value prices/photos. Only one option group may carry prices.',
-    kind: 'rpc',
-    rpc: 'mobile_save_product_catalog',
+    description: 'Replace a product\'s option groups (e.g. size, color), including per-value prices/photos. Any existing group not sent is DELETED; send a group\'s id to keep it. Only one group may carry prices. The category is unchanged unless category_id is given (null clears it).',
+    kind: 'custom',
     inputSchema: {
       product_id: z.string(),
-      category_id: z.string().optional(),
+      category_id: z.string().nullable().optional(),
       options: z.array(z.object({
         id: z.string().optional(),
         name: z.string(),
         type: z.string().optional(),
         values: z.array(z.string()),
-        value_details: z.any().optional(),
+        value_details: z.record(z.string(), z.object({
+          price: z.number().positive().optional(),
+          compare_at_price: z.number().positive().optional(),
+          image_url: z.string().optional(),
+        })).optional().describe('Per value, keyed by the value text'),
         sort_order: z.number().int().optional(),
       })),
     },
-    build: (a, { storeId }) => ({ p_store_id: storeId, p_product_id: a.product_id, p_category_id: a.category_id ?? null, p_options: a.options }),
+    async handler(a, { ctx, storeId, rpcRegistry }) {
+      let categoryId = a.category_id;
+      if (categoryId === undefined) {
+        // The RPC always writes the category, so an omitted one must be sent back unchanged.
+        const current = await ctx.one('SELECT category_id FROM public.products WHERE id = $1 AND store_id = $2', [a.product_id, storeId]);
+        categoryId = current?.category_id ?? null;
+      }
+      // The RPC names per-value prices/photos "details"; undefined leaves the saved ones untouched.
+      const options = a.options.map(({ value_details, ...o }) => ({ ...o, details: value_details }));
+      return rpcRegistry.mobile_save_product_catalog({ p_store_id: storeId, p_product_id: a.product_id, p_category_id: categoryId, p_options: options }, ctx);
+    },
   },
 ];

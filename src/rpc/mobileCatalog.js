@@ -32,7 +32,7 @@ export default {
     const options = cleanOptions(args.p_options ?? []);
     const categoryId = args.p_category_id == null || args.p_category_id === '' ? null : id(args.p_category_id);
     return ctx.tx(async t => {
-      const product = await t.one('SELECT id FROM public.products WHERE id=$1 AND store_id=$2 AND deleted_at IS NULL FOR UPDATE', [productId, storeId]);
+      const product = await t.one('SELECT id FROM public.products WHERE id=$1 AND store_id=$2 FOR UPDATE', [productId, storeId]);
       if (!product) throw notFound('Product not found');
       if (categoryId && !(await t.one('SELECT id FROM public.categories WHERE id=$1 AND store_id=$2', [categoryId, storeId]))) throw badRequest('Category not in shop');
       await t.q('UPDATE public.products SET category_id=$3, updated_at=now() WHERE id=$1 AND store_id=$2', [productId, storeId, categoryId]);

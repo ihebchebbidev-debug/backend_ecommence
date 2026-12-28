@@ -44,6 +44,10 @@ async function resolveToken(req) {
   return row;
 }
 
+/** Photos may be stored inline as data: URIs; sent as text they would flood the AI's context. */
+const withoutInlineImages = (_key, value) =>
+  (typeof value === 'string' && value.startsWith('data:') ? '[inline image omitted]' : value);
+
 /** Build a fresh McpServer whose tools run against this shop-scoped context. */
 function buildMcpServer(ctx, storeId) {
   const server = new McpServer(SERVER_INFO, { instructions: INSTRUCTIONS });
@@ -63,7 +67,7 @@ function buildMcpServer(ctx, storeId) {
             if (!impl) throw new Error(`Tool ${tool.name} is not available`);
             result = await impl(rpcArgs, ctx);
           }
-          return { content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }] };
+          return { content: [{ type: 'text', text: JSON.stringify(result ?? null, withoutInlineImages, 2) }] };
         } catch (e) {
           const msg = e?.message || 'Tool failed';
           return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };

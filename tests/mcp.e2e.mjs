@@ -20,6 +20,7 @@ if (!process.env.DATABASE_URL) {
   const { server, bootstrap } = await import('../src/server.js');
   const { pool } = await import('../src/db.js');
   const { signApiKey } = await import('../src/lib/jwt.js');
+  const { flushApiLog } = await import('../src/lib/apiLog.js');
   const ANON = signApiKey('anon');
 
   let base, token, storeId, rawToken, tokenId, order;
@@ -98,6 +99,8 @@ if (!process.env.DATABASE_URL) {
   });
 
   after(async () => {
+    await flushApiLog();
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     await pool.end();
   });
@@ -177,6 +180,61 @@ if (!process.env.DATABASE_URL) {
     const list = await callTool(client, 'list_coupons', { limit: 100 });
     const rows = Array.isArray(list.data) ? list.data : list.data?.coupons ?? list.data?.rows ?? [];
     assert.ok(rows.some((c) => c.code === code), 'created coupon not listed');
+    await client.close();
+  });
+
+  test('orders: quote, create, edit, re-item, prepare and history all work and reserve stock', async () => {
+    const client = await connect(rawToken);
+    const [p] = await sql(`INSERT INTO public.products (store_id, name, price, delivery_fee, stock, status, image_url)
+      VALUES ($1, 'MCP product', 20, 7, 10, 'active', $2) RETURNING id`, [storeId, 'data:image/png;base64,' + 'A'.repeat(5000)]);
+    const stock = async () => Number((await sql('SELECT stock FROM public.products WHERE id=$1', [p.id]))[0].stock);
+    const run = async (name, args) => { const r = await callTool(client, name, args); assert.ok(!r.isError, `${name}: ${r.text}`); return r; };
+
+    await run('quote_order', { items: [{ product_id: p.id }] }); // quantity defaults to 1
+    assert.equal(await stock(), 10, 'a quote must not reserve stock');
+    const created = (await run('create_order', { items: [{ product_id: p.id, quantity: 2 }], customer: { client_name: 'Amal', client_phone: '+21622000222', city: 'Tunis' } })).data;
+    assert.ok(created.order_id);
+    assert.equal(await stock(), 8);
+    await run('set_order_items', { order_id: created.order_id, items: [{ product_id: p.id, quantity: 3 }] });
+    assert.equal(await stock(), 7);
+    await run('update_order_details', { order_id: created.order_id, patch: { city: 'Sfax' } });
+    assert.equal((await run('prepare_order', { order_id: created.order_id })).data.outcome, 'prepared');
+    const [row] = await sql('SELECT city, prepared_at FROM public.orders WHERE id=$1', [created.order_id]);
+    assert.equal(row.city, 'Sfax'); assert.ok(row.prepared_at);
+    const got = await run('get_order', { order_id: created.order_id });
+    assert.equal(got.data.id, created.order_id);
+    assert.ok((await run('order_history', { order_id: created.order_id })).data.length > 0);
+    await run('list_clients'); await run('shop_statistics');
+    const top = await run('top_products', { limit: 5 });
+    assert.ok(top.data.some((x) => x.id === p.id));
+    assert.ok(!top.text.includes('data:image') && !got.text.includes('data:image'), 'inline images must not reach the AI');
+    await client.close();
+  });
+
+  test('coupons: disabling a coupon is saved, and the advertised maximum limit is accepted', async () => {
+    const client = await connect(rawToken);
+    const saved = await callTool(client, 'save_coupon', { coupon: { code: `OFF${crypto.randomUUID().slice(0, 6).toUpperCase()}`, type: 'fixed', value: 5 } });
+    assert.ok(!saved.isError, saved.text);
+    assert.equal(saved.data.active, true);
+    const off = await callTool(client, 'set_coupon_active', { coupon_id: saved.data.id, active: false });
+    assert.ok(!off.isError, off.text);
+    assert.equal((await sql('SELECT active FROM public.coupons WHERE id=$1', [saved.data.id]))[0].active, false);
+    const max = await callTool(client, 'list_coupons', { limit: 100 });
+    assert.ok(!max.isError, max.text);
+    const orders = await callTool(client, 'list_orders', { limit: 200 });
+    assert.ok(!orders.isError, orders.text);
+    await client.close();
+  });
+
+  test('product options: per-value prices are saved and an omitted category is kept', async () => {
+    const client = await connect(rawToken);
+    const [cat] = await sql("INSERT INTO public.categories (store_id, name, slug) VALUES ($1, 'MCP cat', 'mcp-cat') RETURNING id", [storeId]);
+    const [p] = await sql("INSERT INTO public.products (store_id, name, price, status, category_id) VALUES ($1, 'Sized', 20, 'active', $2) RETURNING id", [storeId, cat.id]);
+    const res = await callTool(client, 'save_product_options', { product_id: p.id, options: [{ name: 'Taille', values: ['S', 'L'], value_details: { L: { price: 25 } } }] });
+    assert.ok(!res.isError, res.text);
+    assert.equal((await sql('SELECT category_id FROM public.products WHERE id=$1', [p.id]))[0].category_id, cat.id);
+    const [opt] = await sql('SELECT value_details FROM public.product_options WHERE product_id=$1', [p.id]);
+    assert.equal(Number(opt.value_details.L.price), 25);
     await client.close();
   });
 
