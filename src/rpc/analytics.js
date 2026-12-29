@@ -4,7 +4,7 @@
 
 // Statuses that count as "confirmed revenue" — kept identical to the web
 // Statistics screen's client-side filter so the numbers do not drift.
-const CONFIRMED_STATUSES = ['confirmed', 'delivered', 'shipped'];
+export const CONFIRMED_STATUSES = ['confirmed', 'delivered', 'shipped'];
 
 export default {
   /**

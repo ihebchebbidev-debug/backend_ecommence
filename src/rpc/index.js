@@ -45,6 +45,7 @@ import experimentEventsRpc from './experimentEvents.js';
 import messengerRpc from './messenger.js';
 import assistantRpc from './assistant.js';
 import designRpc from './design.js';
+import sellerHelpRpc from './sellerHelp.js';
 import analyticsRpc from './analytics.js';
 import mcpRpc from './mcp.js';
 
@@ -87,6 +88,7 @@ export const rpcRegistry = {
   ...messengerRpc,
   ...assistantRpc,
   ...designRpc,
+  ...sellerHelpRpc,
   ...clientProfilesRpc,
   ...analyticsRpc,
   ...mcpRpc,

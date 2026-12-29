@@ -5,7 +5,7 @@ export const MAX_INSTRUCTIONS = 3000;
 export const MAX_QUESTION = 1000;
 const ALL_PRODUCTS = 25, BEST = 12, OTHER_NAMES = 40;
 
-const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f\u064B-\u065F\u0670]/g, '').toLowerCase()
+export const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f\u064B-\u065F\u0670]/g, '').toLowerCase()
   .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/[^a-z0-9\u0621-\u064A]+/g, ' ').trim();
 const words = (s) => [...new Set(fold(s).split(' ').map((w) => (w.length > 4 ? w.replace(/^(وال|بال|ال)/, '').replace(/s$/, '') : w)).filter((w) => w.length > 2))];
 
