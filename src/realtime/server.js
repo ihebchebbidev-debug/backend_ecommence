@@ -22,6 +22,9 @@ export function attachRealtime(httpServer) {
     console.error('[realtime] LISTEN failed:', e.message),
   );
 
+  // This connection is outside the pool: close it with the server, or the process never ends.
+  httpServer.on('close', () => { listener.end().catch(() => {}); });
+
   listener.on('notification', (msg) => {
     let payload;
     try { payload = JSON.parse(msg.payload); } catch { return; }
@@ -133,6 +136,7 @@ export function attachRealtime(httpServer) {
 
   // Keepalive.
   const ping = setInterval(() => { for (const c of clients) { try { c.socket.ping(); } catch { /* */ } } }, 30_000);
+  ping.unref?.();
   wss.on('close', () => clearInterval(ping));
 
   return wss;

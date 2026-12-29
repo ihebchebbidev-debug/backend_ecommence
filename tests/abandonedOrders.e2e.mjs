@@ -67,6 +67,8 @@ if (!process.env.DATABASE_URL) {
   });
 
   after(async () => {
+    // Write the pending request log and drop idle connections first, or the process never ends.
+    await (await import('../src/lib/apiLog.js')).flushApiLog(); server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     await pool.end();
   });

@@ -112,13 +112,15 @@ export default {
         AND created_at >= ($2::date)::timestamp AT TIME ZONE $4 AND created_at < ($3::date + 1)::timestamp AT TIME ZONE $4 FOR UPDATE`, [p_store_id, p_from, p_to, store.timezone]);
       if (!rows.length) throw badRequest(table === 'clients' ? 'Aucun client sur cette période' : 'Aucun produit sur cette période');
       const ids = rows.map((r) => r.id);
+      // Merged phones/emails disappear with the client: keep them in the 10-day restore copy too.
+      const contacts = table === 'clients' ? await t.q('SELECT client_id, kind, value, match_key FROM public.store_client_identities WHERE client_id = ANY($1::uuid[])', [ids]) : [];
       if (table === 'clients') {
         await t.q('UPDATE public.orders SET client_id = NULL WHERE client_id = ANY($1::uuid[]) AND store_id = $2', [ids, p_store_id]);
         await t.q('DELETE FROM public.clients WHERE id = ANY($1::uuid[]) AND store_id = $2', [ids, p_store_id]);
       } else {
         await t.q(`UPDATE public.products SET status = 'deleted', updated_at = now() WHERE id = ANY($1::uuid[]) AND store_id = $2`, [ids, p_store_id]);
       }
-      const snapshot = table === 'clients' ? rows : rows.map((r) => ({ id: r.id, status: r.status }));
+      const snapshot = table === 'clients' ? rows.map((r) => ({ ...r, identities: contacts.filter((i) => i.client_id === r.id) })) : rows.map((r) => ({ id: r.id, status: r.status }));
       return t.one(`INSERT INTO public.privacy_data_deletions (store_id, user_id, kind, period_from, period_to, timezone, item_ids, snapshot, deleted_count)
         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid[],$8::jsonb,$9) RETURNING id, kind, deleted_count, restore_until`,
         [p_store_id, ctx.userId, p_kind, p_from, p_to, store.timezone, ids, JSON.stringify(snapshot), ids.length]);

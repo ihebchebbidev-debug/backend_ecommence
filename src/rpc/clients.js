@@ -1,26 +1,29 @@
 // SQL RPC functions: clients (spec 3.5).
-function maskName(name) {
+export function maskName(name) {
   if (name === null || name === undefined || name === '') return '********';
   return '********';
 }
 
-function maskPhone(phone) {
+export function maskPhone(phone) {
   if (phone === null || phone === undefined || phone === '') return '********';
   if (typeof phone === 'string' && phone.startsWith('+216')) return '+216 ** *** ***';
   return '********';
 }
+
+/** SQL (client row = c): every order of this client is hidden by the plan, so its contacts are too. */
+export const PLAN_HIDDEN = `(EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
+  AND (o.quota_blocked = true OR EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid')))
+  AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
+  AND o.quota_blocked IS DISTINCT FROM true
+  AND NOT EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid')))`;
 
 export default {
   async get_store_clients_secure({ p_store_id }, ctx) {
     await ctx.assertStoreAccess(p_store_id);
     const canView = await ctx.canViewCustomerData(p_store_id);
     const rows = await ctx.q(
-      `SELECT c.id, c.name, c.phone, c.email, c.city, c.region, c.status, c.note, c.created_at, c.updated_at, c.store_id,
-         (EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
-            AND (o.quota_blocked = true OR EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid')))
-          AND NOT EXISTS (SELECT 1 FROM public.orders o WHERE o.client_id = c.id AND o.status IS DISTINCT FROM 'abandoned'
-            AND o.quota_blocked IS DISTINCT FROM true
-            AND NOT EXISTS (SELECT 1 FROM public.store_plan_usage pu WHERE pu.order_id = o.id AND pu.commission_status = 'unpaid'))) AS plan_hidden
+      `SELECT c.id, c.name, c.phone, c.email, c.city, c.region, c.status, c.note, c.created_at, c.updated_at, c.store_id, c.tags, c.source,
+         ${PLAN_HIDDEN} AS plan_hidden
        FROM public.clients c WHERE c.store_id = $1`,
       [p_store_id],
     );
@@ -36,6 +39,8 @@ export default {
       created_at: c.created_at,
       updated_at: c.updated_at,
       store_id: c.store_id,
+      tags: c.tags,
+      source: c.source,
       customer_data_visible: canView,
     }));
   },

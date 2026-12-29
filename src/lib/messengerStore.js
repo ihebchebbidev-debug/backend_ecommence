@@ -11,7 +11,9 @@ export const openJson = (ciphertext, iv, version) => decryptPaymentJson(cipherte
 
 /** Conversation projection returned to the website and the phone app. */
 export const CONVERSATION_COLUMNS = `c.id, c.channel, coalesce(c.customer_name, '') AS customer_name, c.customer_picture, c.last_message, c.last_message_at,
-  c.last_direction, c.last_customer_message_at, c.unread_count, c.linked_phone`;
+  c.last_direction, c.last_customer_message_at, c.unread_count, c.linked_phone, c.state, c.assigned_to,
+  (SELECT coalesce(nullif(p.full_name, ''), p.email) FROM public.profiles p WHERE p.id=c.assigned_to) AS assigned_name, c.tags,
+  (SELECT count(*)::int FROM public.store_messenger_notes n WHERE n.conversation_id=c.id) AS notes_count`;
 // A reply Meta never confirmed (network cut, server restart) is shown as failed "UNCONFIRMED" instead of
 // pretending it was sent; a reply still in flight (< 2 min) reads as sent.
 const UNCONFIRMED = `(m.status = 'sending' AND (m.error = 'UNCONFIRMED' OR m.sent_at < now() - interval '2 minutes'))`;
@@ -84,6 +86,8 @@ export async function processPayload(db, body, cfg = messengerConfig()) {
           last_customer_message_at = CASE WHEN $4 = 'in' THEN GREATEST(coalesce(last_customer_message_at, $2), $2) ELSE last_customer_message_at END,
           unread_count = CASE WHEN $4 = 'in' THEN unread_count + 1 ELSE unread_count END,
           pending_ad = CASE WHEN $4 = 'in' THEN NULL ELSE pending_ad END,
+          -- A customer who writes again always comes back to the open chats.
+          state = CASE WHEN $4 = 'in' THEN 'open' ELSE state END,
           updated_at = now()
         WHERE id=$1`, [conv.id, ev.at, preview, ev.direction]);
       if (ev.direction === 'in') {

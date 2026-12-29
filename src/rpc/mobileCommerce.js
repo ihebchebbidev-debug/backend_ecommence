@@ -6,6 +6,7 @@ import { id, text, couponCode, priceCheckout, major, money } from '../lib/commer
 import { orderActor, idempotencyKey, once, setActor } from './mobileOrders.js';
 import { cleanChoice } from '../lib/productOptions.js';
 import { ALL_PLANS_UNLOCKED } from './billing.js';
+import { findClientByPhone } from '../lib/clientIdentity.js';
 
 const conflict = (message, code) => new ApiError(409, message, { code });
 // Products can still change before the parcel leaves.
@@ -93,8 +94,8 @@ export default {
           LEFT JOIN LATERAL (SELECT has_coupons FROM public.plan_limits WHERE plan_id=s.plan_id OR plan=s.subscription_plan ORDER BY (plan_id=s.plan_id) DESC LIMIT 1) pl ON true WHERE s.id=$1`, [actor.storeId]);
         if (!plan?.allowed) throw badRequest('Coupon unavailable', { code: 'COUPON_INVALID' });
       }
-      let client = await t.one('SELECT id FROM public.clients WHERE store_id=$1 AND phone=$2 LIMIT 1', [actor.storeId, customer.phone]);
-      if (!client) client = await t.one(`INSERT INTO public.clients (store_id, name, phone, city, note) VALUES ($1,$2,$3,$4,'') RETURNING id`, [actor.storeId, customer.name, customer.phone, customer.city]);
+      let client = await findClientByPhone(t, actor.storeId, customer.phone);
+      if (!client) client = await t.one(`INSERT INTO public.clients (store_id, name, phone, city, note, source) VALUES ($1,$2,$3,$4,'','order') RETURNING id`, [actor.storeId, customer.name, customer.phone, customer.city]);
       const seq = await t.one(`INSERT INTO public.store_order_seq (store_id, next_val) VALUES ($1, 1)
         ON CONFLICT (store_id) DO UPDATE SET next_val = public.store_order_seq.next_val + 1 RETURNING next_val`, [actor.storeId]);
       const first = quote.rows[0];

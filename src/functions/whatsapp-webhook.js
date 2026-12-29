@@ -49,7 +49,7 @@ async function handleGet(req, res, ctx) {
     return res.status(403).type('text/plain').send('Forbidden: verify token not configured');
   }
 
-  if (token !== savedToken) {
+  if (!timingSafeEqual(String(token), savedToken)) {
     console.error('whatsapp-webhook: token mismatch');
     return res.status(403).type('text/plain').send('Forbidden: token mismatch');
   }
@@ -104,10 +104,9 @@ async function handlePost(req, res, ctx) {
     else if (statuses?.length) eventType = 'status';
   } catch { /* ignore */ }
 
-  Promise.allSettled([
-    ctx.q(`INSERT INTO public.whatsapp_webhook_events (event_type, payload) VALUES ($1,$2)`, [eventType, JSON.stringify(body)]),
-    ctx.q(`UPDATE public.phone_verification_settings SET whatsapp_webhook_last_event_at=now() WHERE id=$1`, [SETTINGS_ID]),
-  ]).catch(() => {});
+  // "OK" only once the event is saved: if the save fails, the 500 makes Meta send it again instead of losing it.
+  await ctx.q(`INSERT INTO public.whatsapp_webhook_events (event_type, payload) VALUES ($1,$2)`, [eventType, JSON.stringify(body)]);
+  ctx.q(`UPDATE public.phone_verification_settings SET whatsapp_webhook_last_event_at=now() WHERE id=$1`, [SETTINGS_ID]).catch(() => {});
 
   return res.status(200).json({ ok: true });
 }
@@ -120,6 +119,6 @@ export default async function whatsappWebhook(req, res, ctx) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';
     console.error('whatsapp-webhook error:', msg);
-    return res.status(500).json({ error: msg });
+    return res.status(500).json({ error: 'Internal error' });
   }
 }

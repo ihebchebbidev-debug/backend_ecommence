@@ -9,6 +9,7 @@ import { cleanCheckoutAnswers, answersAsNotes } from '../lib/checkoutExtras.js';
 import { checkoutConsent, recordCheckoutConsent } from '../lib/metaCheckoutConsent.js';
 import { captureAbandoned } from '../lib/abandonedCheckout.js';
 import { recordOrderExperiment } from '../lib/experimentPricing.js';
+import { findClientByPhone } from '../lib/clientIdentity.js';
 
 const ORDER_COLUMNS_SECURE = `
   o.id, o.order_number, o.client_id, o.client_name, o.client_phone, o.product_id,
@@ -497,7 +498,8 @@ export default {
       const buyerIp = ctx.requestIp ? String(ctx.requestIp).replace(/^::ffff:/, '').slice(0, 64) : null;
       if (phoneDigits) {
         const bad = await t.one(`SELECT 1 AS hit FROM public.clients WHERE store_id=$1 AND status='blacklist'
-          AND right(regexp_replace(coalesce(phone,''), '\\D', '', 'g'), 8) = $2 LIMIT 1`, [p_store_id, phoneDigits]);
+          AND (right(regexp_replace(coalesce(phone,''), '\\D', '', 'g'), 8) = $2
+            OR EXISTS (SELECT 1 FROM public.store_client_identities i WHERE i.client_id=clients.id AND i.kind='phone' AND right(i.match_key, 8) = $2)) LIMIT 1`, [p_store_id, phoneDigits]);
         if (bad) throw forbidden('Commande impossible depuis ce numéro ou cet appareil', { code: 'ORDER_BLOCKED' });
       }
       const limits = parseLimits(await t.q(`SELECT key, value FROM public.store_settings WHERE store_id=$1 AND key = ANY($2)`, [p_store_id, LIMIT_KEYS]));
@@ -528,13 +530,13 @@ export default {
       }
 
       let clientRow = null;
-      if (client.phone) clientRow = await t.one('SELECT id FROM public.clients WHERE store_id = $1 AND phone = $2 LIMIT 1', [p_store_id, client.phone]);
+      if (client.phone) clientRow = await findClientByPhone(t, p_store_id, client.phone);
       // A returning customer's newly typed email is the one card payments must use.
       if (clientRow && client.email) await t.q('UPDATE public.clients SET email=$2 WHERE id=$1 AND email IS DISTINCT FROM $2', [clientRow.id, client.email]);
       if (!clientRow) {
         clientRow = await t.one(
-          `INSERT INTO public.clients (store_id, name, phone, email, city, region, note)
-           VALUES ($1, $2, $3, $4, $5, $6, '') RETURNING id`,
+          `INSERT INTO public.clients (store_id, name, phone, email, city, region, note, source)
+           VALUES ($1, $2, $3, $4, $5, $6, '', 'checkout') RETURNING id`,
           [p_store_id, client.name, client.phone, client.email, client.city, client.region],
         );
       }

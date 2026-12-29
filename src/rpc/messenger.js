@@ -10,6 +10,9 @@ import {
 import { GraphError, loginUrl, sendMessage, subscribePage, unsubscribePage } from '../lib/messengerGraph.js';
 import { CONVERSATION_COLUMNS, MESSAGE_COLUMNS, importHistory, markConnection, openJson, openToken, sealToken } from '../lib/messengerStore.js';
 import { createLogger } from '../lib/logger.js';
+import { audit } from '../lib/audit.js';
+import { cleanTags } from '../lib/clientIdentity.js';
+import { effectivePermission } from '../lib/rolePermissionDefaults.js';
 
 const log = createLogger('messenger');
 
@@ -62,6 +65,18 @@ async function conversationOf(db, storeId, conversationId) {
   return c;
 }
 const publicConversation = ({ page_id, customer_ref, ...c }) => c;
+const STATES = ['open', 'pending', 'closed'];
+/** Owner and active members who may use the inbox: the only people a chat can be given to. */
+async function assignees(ctx, storeId) {
+  const rows = await ctx.q(`SELECT DISTINCT ON (x.id) x.id, x.role, coalesce(nullif(p.full_name, ''), p.email) AS name, rp.permissions FROM (
+      SELECT user_id AS id, 'owner' AS role, 0 AS rank FROM public.platform_stores WHERE id=$1
+      UNION ALL SELECT user_id, role, 1 FROM public.store_members WHERE store_id=$1 AND deleted_at IS NULL AND coalesce(status,'') NOT IN ('pending','disabled','inactive','revoked','suspended')
+    ) x JOIN public.profiles p ON p.id=x.id AND p.status='active' AND p.deleted_at IS NULL AND p.suspended_at IS NULL
+    LEFT JOIN public.store_role_permissions rp ON rp.store_id=$1 AND rp.role=x.role ORDER BY x.id, x.rank`, [storeId]);
+  return rows.filter((r) => effectivePermission(r.role, r.permissions, INBOX)).map(({ id: userId, name, role }) => ({ id: userId, name, role }))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+const NOTE_COLUMNS = 'n.id, n.body, n.author_name, n.author_user_id, n.created_at';
 const likeTerm = (s) => `%${s.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
 
 export default {
@@ -119,6 +134,7 @@ export default {
         [p_store_id, page.id, page.name, page.picture, ig?.id ?? null, ig?.username ?? null, sealed.ciphertext, sealed.iv, sealed.version, ctx.userId]);
       // Single use: the Facebook hand-off cannot connect a second time.
       await t.q('DELETE FROM public.store_messenger_oauth WHERE id=$1', [row.id]);
+      await audit(t, ctx, p_store_id, 'messenger.connected', page.id, { instagram: !!ig });
       return previous;
     });
     // Switching to another Page: stop the old Page from sending us its messages.
@@ -142,6 +158,7 @@ export default {
       // Best effort: the Page may already be gone or its token unreadable; the shop is disconnected either way.
       try { if (cfg.available) await unsubscribePage(cfg, conn.page_id, openToken(conn)); } catch { /* ignore */ }
       await ctx.q('DELETE FROM public.store_messenger_connections WHERE store_id=$1', [p_store_id]);
+      await audit(ctx, ctx, p_store_id, 'messenger.disconnected', conn.page_id);
     }
     return statusOf(ctx, p_store_id);
   },
@@ -154,13 +171,16 @@ export default {
     return statusOf(ctx, p_store_id);
   },
 
-  async messenger_conversations({ p_store_id, p_channel = 'all', p_filter = 'all', p_search = null, p_cursor = null }, ctx) {
+  async messenger_conversations({ p_store_id, p_channel = 'all', p_filter = 'all', p_search = null, p_cursor = null, p_state = 'all', p_assignee = 'all', p_tag = null }, ctx) {
     await inboxAccess(ctx, p_store_id);
     const channel = ['all', 'messenger', 'instagram'].includes(p_channel) ? p_channel : 'all';
     const filter = ['all', 'unread', 'open', 'linked'].includes(p_filter) ? p_filter : 'all';
     const search = typeof p_search === 'string' && p_search.trim() ? p_search.trim().slice(0, 80) : null;
     const cursor = decodeCursor(p_cursor);
     if (cursor === undefined) throw badRequest('Invalid cursor');
+    const state = STATES.includes(p_state) ? p_state : 'all';
+    const assignee = p_assignee === 'me' ? ctx.userId : p_assignee === 'none' ? 'none' : p_assignee && p_assignee !== 'all' ? id(p_assignee) : 'all';
+    const tag = typeof p_tag === 'string' && p_tag.trim() ? p_tag.trim().toLowerCase().slice(0, 60) : null;
     const digits = search ? search.replace(/\D/g, '') : '';
     const rows = await ctx.q(`SELECT ${CONVERSATION_COLUMNS} FROM public.store_messenger_conversations c
       WHERE c.store_id=$1 AND c.last_message_at IS NOT NULL
@@ -169,9 +189,12 @@ export default {
         AND ($3 <> 'open' OR c.last_customer_message_at > now() - interval '24 hours')
         AND ($3 <> 'linked' OR c.linked_phone IS NOT NULL)
         AND ($4::text IS NULL OR c.customer_name ILIKE $4 OR c.last_message ILIKE $4 OR ($5 <> '' AND c.linked_phone LIKE '%' || $5 || '%'))
+        AND ($8 = 'all' OR c.state = $8)
+        AND ($9 = 'all' OR ($9 = 'none' AND c.assigned_to IS NULL) OR c.assigned_to::text = $9)
+        AND ($10::text IS NULL OR EXISTS (SELECT 1 FROM unnest(c.tags) x WHERE lower(x) = $10))
         AND ($6::timestamptz IS NULL OR (c.last_message_at, c.id) < ($6::timestamptz, $7::uuid))
       ORDER BY c.last_message_at DESC, c.id DESC LIMIT 31`,
-    [p_store_id, channel, filter, search ? likeTerm(search) : null, digits.length >= 3 ? digits : '', cursor?.at ?? null, cursor?.id ?? null]);
+    [p_store_id, channel, filter, search ? likeTerm(search) : null, digits.length >= 3 ? digits : '', cursor?.at ?? null, cursor?.id ?? null, state, assignee, tag]);
     const page = rows.slice(0, 30);
     return { items: page, next_cursor: rows.length > 30 ? encodeCursor(page[29].last_message_at, page[29].id) : null };
   },
@@ -263,6 +286,78 @@ export default {
     if (p_phone != null && p_phone !== '' && !phone) throw fail('PHONE_INVALID', 'Numéro tunisien à 8 chiffres attendu');
     await ctx.q('UPDATE public.store_messenger_conversations SET linked_phone=$2, updated_at=now() WHERE id=$1', [conv.id, phone]);
     return publicConversation(await conversationOf(ctx, p_store_id, conv.id));
+  },
+
+  /** Work state, assignee and tags. Only the fields sent are changed. */
+  async messenger_update({ p_store_id, p_conversation_id, p_state, p_assigned_to, p_tags }, ctx) {
+    await inboxAccess(ctx, p_store_id);
+    const conv = await conversationOf(ctx, p_store_id, p_conversation_id);
+    if (p_state !== undefined && !STATES.includes(p_state)) throw fail('STATE_INVALID', 'État inconnu');
+    const tags = p_tags === undefined ? conv.tags : cleanTags(p_tags);
+    let assigned = conv.assigned_to;
+    if (p_assigned_to !== undefined) {
+      assigned = p_assigned_to === null ? null : id(p_assigned_to);
+      if (assigned && assigned !== conv.assigned_to && !(await assignees(ctx, p_store_id)).some((a) => a.id === assigned)) throw fail('ASSIGNEE_INVALID', 'Cette personne n’a pas accès aux messages de la boutique');
+    }
+    const state = p_state ?? conv.state;
+    await ctx.tx(async (t) => {
+      await t.q(`UPDATE public.store_messenger_conversations SET state=CASE WHEN $2::boolean THEN $3 ELSE state END, assigned_to=CASE WHEN $4::boolean THEN $5::uuid ELSE assigned_to END,
+        tags=CASE WHEN $6::boolean THEN $7::text[] ELSE tags END, updated_at=now() WHERE id=$1`, [conv.id, p_state !== undefined, state, p_assigned_to !== undefined, assigned, p_tags !== undefined, tags]);
+      if (assigned !== conv.assigned_to) await audit(t, ctx, p_store_id, 'conversation.assigned', conv.id, { from: conv.assigned_to, to: assigned });
+      if (state !== conv.state) await audit(t, ctx, p_store_id, 'conversation.state', conv.id, { from: conv.state, to: state });
+    });
+    return publicConversation(await conversationOf(ctx, p_store_id, conv.id));
+  },
+
+  async messenger_assignees({ p_store_id }, ctx) {
+    await inboxAccess(ctx, p_store_id);
+    return { me: ctx.userId, people: await assignees(ctx, p_store_id) };
+  },
+
+  async messenger_notes({ p_store_id, p_conversation_id }, ctx) {
+    await inboxAccess(ctx, p_store_id);
+    const conv = await conversationOf(ctx, p_store_id, p_conversation_id);
+    return { notes: await ctx.q(`SELECT ${NOTE_COLUMNS} FROM public.store_messenger_notes n WHERE n.conversation_id=$1 ORDER BY n.created_at DESC, n.id DESC LIMIT 100`, [conv.id]) };
+  },
+
+  /** Internal note for the team; never goes near Facebook. The same key saves once. */
+  async messenger_note_add({ p_store_id, p_conversation_id, p_body, p_client_key }, ctx) {
+    await inboxAccess(ctx, p_store_id);
+    const conv = await conversationOf(ctx, p_store_id, p_conversation_id);
+    const key = text(p_client_key, 100, true);
+    const body = typeof p_body === 'string' ? p_body.trim() : '';
+    if (!body) throw badRequest('Note vide', { code: 'EMPTY' });
+    if (body.length > 2000) throw fail('TOO_LONG', 'Note trop longue (2000 caractères maximum)');
+    const author = await ctx.one('SELECT full_name FROM public.profiles WHERE id=$1', [ctx.userId]);
+    await ctx.q(`INSERT INTO public.store_messenger_notes (store_id, conversation_id, body, client_key, author_user_id, author_name) VALUES ($1,$2,$3,$4,$5,$6)
+      ON CONFLICT (store_id, client_key) WHERE client_key IS NOT NULL DO NOTHING`, [p_store_id, conv.id, body, key, ctx.userId, author?.full_name || null]);
+    const note = await ctx.one(`SELECT ${NOTE_COLUMNS} FROM public.store_messenger_notes n WHERE n.store_id=$1 AND n.client_key=$2 AND n.conversation_id=$3`, [p_store_id, key, conv.id]);
+    if (!note) throw badRequest('Clé déjà utilisée pour une autre discussion', { code: 'KEY_REUSED' });
+    return note;
+  },
+
+  async messenger_note_delete({ p_store_id, p_note_id }, ctx) {
+    await inboxAccess(ctx, p_store_id);
+    const note = await ctx.one('SELECT id, conversation_id, author_user_id FROM public.store_messenger_notes WHERE id=$1 AND store_id=$2', [id(p_note_id), p_store_id]);
+    if (!note) return { ok: true }; // already gone
+    // Members remove their own notes; the owner and admins may remove any.
+    if (note.author_user_id !== ctx.userId && !['owner', 'admin'].includes(await ctx.storeRole(p_store_id))) throw forbidden('Seul l’auteur peut supprimer cette note', { code: 'NOTE_NOT_YOURS' });
+    await ctx.tx(async (t) => {
+      const gone = await t.one('DELETE FROM public.store_messenger_notes WHERE id=$1 RETURNING id', [note.id]);
+      if (gone) await audit(t, ctx, p_store_id, 'conversation.note_deleted', note.conversation_id);
+    });
+    return { ok: true };
+  },
+
+  /** Sensitive actions of the shop, newest first (owner and admins with the settings permission). */
+  async store_audit_list({ p_store_id, p_cursor = null }, ctx) {
+    await settingsAccess(ctx, p_store_id);
+    const cursor = decodeCursor(p_cursor);
+    if (cursor === undefined) throw badRequest('Invalid cursor');
+    const rows = await ctx.q(`SELECT id, action, actor_name, entity_id, details, created_at FROM public.store_audit_events
+      WHERE store_id=$1 AND ($2::timestamptz IS NULL OR (created_at, id) < ($2::timestamptz, $3::uuid)) ORDER BY created_at DESC, id DESC LIMIT 31`, [p_store_id, cursor?.at ?? null, cursor?.id ?? null]);
+    const page = rows.slice(0, 30);
+    return { items: page, next_cursor: rows.length > 30 ? encodeCursor(page[29].created_at, page[29].id) : null };
   },
 
   async messenger_unread_count({ p_store_id }, ctx) {

@@ -14,6 +14,7 @@ import storesRpc from './stores.js';
 import ordersRpc from './orders.js';
 import agentsRpc from './agents.js';
 import clientsRpc from './clients.js';
+import clientProfilesRpc from './clientProfiles.js';
 import productsRpc from './products.js';
 import deliveryRpc from './delivery.js';
 import paymentsRpc from './payments.js';
@@ -82,6 +83,7 @@ export const rpcRegistry = {
   ...experimentsRpc,
   ...experimentEventsRpc,
   ...messengerRpc,
+  ...clientProfilesRpc,
   ...analyticsRpc,
   ...mcpRpc,
 };

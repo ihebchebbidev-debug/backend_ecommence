@@ -55,8 +55,8 @@ app.use(
 app.options('*', cors({ origin: true, credentials: true, maxAge: 86400 }));
 
 // Raw body for signature-verified webhooks, JSON everywhere else.
-app.use('/functions/v1/whatsapp-webhook', express.raw({ type: '*/*', limit: '2mb' }));
-app.use('/functions/v1/messenger-webhook', express.raw({ type: '*/*', limit: '2mb' }));
+app.use('/functions/v1/whatsapp-webhook', express.raw({ type: '*/*', limit: '4mb' }));
+app.use('/functions/v1/messenger-webhook', express.raw({ type: '*/*', limit: '4mb' }));
 // Ticketing screenshots arrive as base64 in the JSON body: allow a larger payload on that
 // path only (parsed here first; the global 10 MB parser then skips the already-read body).
 app.use('/support/v1', express.json({ limit: '48mb' }));
