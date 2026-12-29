@@ -12,7 +12,7 @@ const MESSAGES = {
   AI_UNAVAILABLE: 'L’assistant n’est pas encore configuré sur la plateforme', AI_LIMIT: 'La limite de réponses du jour est atteinte',
   AI_BUSY: 'L’assistant est très demandé, réessayez dans une minute', AI_TIMEOUT: 'L’assistant met trop de temps à répondre',
 };
-async function ask(work) {
+export async function ask(work) {
   try { return await work(); }
   catch (e) { if (e instanceof AiError) throw conflict(MESSAGES[e.code] || 'L’assistant n’a pas pu répondre', { code: MESSAGES[e.code] ? e.code : 'AI_FAILED' }); throw e; }
 }

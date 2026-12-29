@@ -39,6 +39,16 @@ async function book(db, storeId, source, conversationId, cfg) {
   });
 }
 
+/** One counted request. `finish` records how it ended; a provider failure is recorded here. */
+export async function callModel(db, storeId, { source, conversationId = null }, messages, cfg) {
+  const run = await book(db, storeId, source, conversationId, cfg);
+  const started = Date.now();
+  const close = (outcome, reason, r) => db.q('UPDATE public.store_ai_runs SET outcome=$2, reason=$3, model=$4, tokens_in=$5, tokens_out=$6, ms=$7 WHERE id=$1',
+    [run.id, outcome, reason, r?.model ?? null, r?.tokensIn ?? 0, r?.tokensOut ?? 0, Date.now() - started]);
+  try { const r = await complete(messages, cfg); return { r, finish: (outcome, reason) => close(outcome, reason, r) }; }
+  catch (e) { const err = e instanceof AiError ? e : new AiError('AI_FAILED'); await close('failed', err.code); throw err; }
+}
+
 /**
  * Answers the last customer message of `turns` ([{ role: 'user'|'assistant', text }]).
  * Returns { reply, handoff, reason }; throws AiError when no model answered.
@@ -54,18 +64,12 @@ export async function answer(db, storeId, turns, { source, conversationId = null
     return { reply: HANDOFF_TEXT[language], handoff: true, reason: 'PERSON' };
   }
   const data = await shopData(db, storeId, questions);
-  const run = await book(db, storeId, source, conversationId, cfg);
-  const started = Date.now();
-  const finish = (outcome, reason, r) => db.q('UPDATE public.store_ai_runs SET outcome=$2, reason=$3, model=$4, tokens_in=$5, tokens_out=$6, ms=$7 WHERE id=$1',
-    [run.id, outcome, reason, r?.model ?? null, r?.tokensIn ?? 0, r?.tokensOut ?? 0, Date.now() - started]);
-  let r;
-  try { r = await complete([{ role: 'system', content: systemPrompt(data, language) }, ...history], cfg); }
-  catch (e) { const code = e instanceof AiError ? e.code : 'AI_FAILED'; await finish('failed', code); throw e instanceof AiError ? e : new AiError('AI_FAILED'); }
+  const { r, finish } = await callModel(db, storeId, { source, conversationId }, [{ role: 'system', content: systemPrompt(data, language) }, ...history], cfg);
   const parsed = parseAnswer(r.content);
   // An unreadable answer or a figure that isn't the shop's never reaches the customer.
   const reason = !parsed ? 'UNREADABLE' : !figuresOk(parsed.reply, data, questions) ? 'PRICE_CHECK' : parsed.handoff ? 'ASKED' : null;
   const reply = reason === 'UNREADABLE' || reason === 'PRICE_CHECK' ? HANDOFF_TEXT[language] : parsed.reply;
-  await finish(reason ? 'handoff' : 'replied', reason, r);
+  await finish(reason ? 'handoff' : 'replied', reason);
   return { reply, handoff: !!reason, reason };
 }
 

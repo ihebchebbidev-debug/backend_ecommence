@@ -17,6 +17,7 @@
     "test:traffic": "node --test --test-force-exit tests/traffic.e2e.mjs",
     "test:messenger": "node --test --test-force-exit tests/messenger.e2e.mjs",
     "test:assistant": "node --test --test-force-exit --test-timeout=90000 tests/assistant.e2e.mjs",
+    "test:design": "node --test --test-force-exit --test-timeout=90000 tests/design.e2e.mjs",
     "test:communication": "node --test --test-force-exit --test-timeout=90000 tests/communication.e2e.mjs",
     "test:google": "node --test --test-force-exit tests/googleAuthRules.test.mjs tests/googleAuth.e2e.mjs",
     "test:human": "node --test --test-force-exit tests/humanCheck.test.mjs"

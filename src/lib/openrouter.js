@@ -25,7 +25,7 @@ export async function complete(messages, cfg = aiConfig()) {
     res = await fetch(URL_CHAT, {
       method: 'POST', signal: AbortSignal.timeout(cfg.timeoutMs),
       headers: { authorization: `Bearer ${cfg.key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ models: cfg.models, messages, max_tokens: 500, temperature: 0.2, reasoning: { enabled: false } }),
+      body: JSON.stringify({ models: cfg.models, messages, max_tokens: cfg.maxTokens || 500, temperature: 0.2, reasoning: { enabled: false } }),
     });
     body = await res.json();
   } catch (e) { throw new AiError(e?.name === 'TimeoutError' ? 'AI_TIMEOUT' : 'AI_FAILED'); }
