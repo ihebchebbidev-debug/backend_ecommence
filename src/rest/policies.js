@@ -202,6 +202,8 @@ export const policies = {
   store_messenger_webhook_inbox: denied(),
   store_messenger_unsent: denied(),
   store_messenger_notes: denied(),
+  store_ai_settings: denied(),
+  store_ai_runs: denied(),
   store_audit_events: denied(),
   // Merges and extra contacts bypass per-client masking, so only rpc/clientProfiles.js reads them.
   store_client_merges: denied(),

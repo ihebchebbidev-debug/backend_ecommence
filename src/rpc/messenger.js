@@ -9,6 +9,7 @@ import {
 } from '../lib/messenger.js';
 import { GraphError, loginUrl, sendMessage, subscribePage, unsubscribePage } from '../lib/messengerGraph.js';
 import { CONVERSATION_COLUMNS, MESSAGE_COLUMNS, importHistory, markConnection, openJson, openToken, sealToken } from '../lib/messengerStore.js';
+import { deliverReply } from '../lib/messengerSend.js';
 import { createLogger } from '../lib/logger.js';
 import { audit } from '../lib/audit.js';
 import { cleanTags } from '../lib/clientIdentity.js';
@@ -26,11 +27,11 @@ async function signedIn(ctx, storeId) {
   if (!(await ctx.isActiveUser())) throw forbidden('Account unavailable');
   await ctx.assertStoreAccess(id(storeId));
 }
-async function inboxAccess(ctx, storeId) {
+export async function inboxAccess(ctx, storeId) {
   await signedIn(ctx, storeId);
   if (!(await ctx.hasStorePermission(storeId, INBOX))) throw forbidden('Il faut la permission de gérer les clients', { code: 'MESSENGER_PERMISSION' });
 }
-async function settingsAccess(ctx, storeId) {
+export async function settingsAccess(ctx, storeId) {
   await signedIn(ctx, storeId);
   if (!(await canConfigureShop(ctx, storeId, SETTINGS))) throw forbidden('Il faut être propriétaire ou administrateur avec la permission des réglages', { code: 'MESSENGER_PERMISSION' });
 }
@@ -226,48 +227,8 @@ export default {
     const conv = await conversationOf(ctx, p_store_id, p_conversation_id);
     if (raw && raw.conversation_id !== conv.id) throw badRequest('Clé déjà utilisée pour une autre discussion', { code: 'KEY_REUSED' });
     if (body.length > maxTextFor(conv.channel)) throw fail('TOO_LONG', `Message trop long (${maxTextFor(conv.channel)} caractères maximum)`);
-    const conn = await ctx.one('SELECT * FROM public.store_messenger_connections WHERE store_id=$1', [p_store_id]);
-    if (!conn || conn.page_id !== conv.page_id) throw fail('NOT_CONNECTED', 'Votre Page Facebook n’est plus connectée');
-    if (conn.status === 'expired') throw fail('TOKEN_EXPIRED', 'La connexion à Facebook a expiré');
-    const payload = sendBody(conv.customer_ref, body, conv.last_customer_message_at);
-    if (!payload) throw fail('WINDOW_CLOSED', 'Le client doit vous réécrire avant que vous puissiez répondre');
-    const cfg = requireAvailable();
     const author = await ctx.one('SELECT full_name FROM public.profiles WHERE id=$1', [ctx.userId]);
-    const claim = raw
-      // Retry of a reply Facebook refused: reuse its row (one bubble), claimed atomically.
-      ? await ctx.one(`UPDATE public.store_messenger_messages SET status='sending', error=NULL, text=$2, sent_at=now() WHERE id=$1 AND status='failed' AND error IS DISTINCT FROM 'UNCONFIRMED' RETURNING id`, [raw.id, body])
-      : await ctx.one(`INSERT INTO public.store_messenger_messages (store_id, conversation_id, client_key, direction, text, status, author_user_id, author_name)
-          VALUES ($1,$2,$3,'out',$4,'sending',$5,$6) ON CONFLICT DO NOTHING RETURNING id`, [p_store_id, conv.id, key, body, ctx.userId, author?.full_name || null]);
-    if (!claim) return readback('m.store_id=$1 AND m.client_key=$2', [p_store_id, key]);
-    let mid;
-    const sentAt = new Date().toISOString(); // when the reply left: orders it before customer messages that followed
-    try { mid = await sendMessage(cfg, conn.page_id, openToken(conn), payload); }
-    catch (e) {
-      const code = e instanceof GraphError ? e.code : 'FAILED';
-      if (code === 'NETWORK') {
-        // No answer from Facebook: the reply may have reached the customer. Keep it as "not confirmed" (its echo
-        // confirms it later); retrying the same tap will not send it again.
-        await ctx.q(`UPDATE public.store_messenger_messages SET error='UNCONFIRMED' WHERE id=$1 AND status='sending'`, [claim.id]);
-        throw fail('UNCONFIRMED', 'Facebook n’a pas confirmé l’envoi : vérifiez la discussion avant de renvoyer');
-      }
-      const safe = ['TOKEN_EXPIRED', 'WINDOW_CLOSED', 'RECIPIENT_UNAVAILABLE', 'PERMISSION'].includes(code) ? code : 'FAILED';
-      // Facebook clearly refused: keep the reply visible as failed with the reason.
-      await ctx.q(`UPDATE public.store_messenger_messages SET status='failed', error=$2 WHERE id=$1 AND status='sending'`, [claim.id, safe]);
-      if (code === 'TOKEN_EXPIRED') await markConnection(ctx, p_store_id, 'expired', 'TOKEN_EXPIRED');
-      throw fail(['TOKEN_EXPIRED', 'WINDOW_CLOSED'].includes(code) ? code : 'FAILED', 'Envoi refusé par Facebook');
-    }
-    await ctx.tx(async (t) => {
-      // Instagram echoes carry no app id: if this reply's echo was stored before Meta answered, keep one copy.
-      await t.q(`DELETE FROM public.store_messenger_messages WHERE store_id=$1 AND mid=$2 AND id<>$3 AND direction='out' AND client_key IS NULL`, [p_store_id, mid, claim.id]);
-      // A read/delivery receipt may already have arrived: never downgrade it.
-      await t.q(`UPDATE public.store_messenger_messages SET mid=$2, status=CASE WHEN status IN ('delivered','read') THEN status ELSE 'sent' END, error=NULL, sent_at=$3 WHERE id=$1`, [claim.id, mid, sentAt]);
-      // A customer message processed meanwhile stays the newest line of the chat list.
-      await t.q(`UPDATE public.store_messenger_conversations SET
-          last_message = CASE WHEN last_message_at IS NULL OR $3 > last_message_at THEN $2 ELSE last_message END,
-          last_direction = CASE WHEN last_message_at IS NULL OR $3 > last_message_at THEN 'out' ELSE last_direction END,
-          last_message_at = GREATEST(coalesce(last_message_at, $3), $3), updated_at=now() WHERE id=$1`, [conv.id, previewText(body, []), sentAt]);
-    });
-    return readback('m.id=$1', [claim.id]);
+    return deliverReply(ctx, { ...conv, store_id: p_store_id }, { key, body, raw, authorId: ctx.userId, authorName: author?.full_name || null });
   },
 
   async messenger_mark_read({ p_store_id, p_conversation_id }, ctx) {
@@ -289,8 +250,9 @@ export default {
   },
 
   /** Work state, assignee and tags. Only the fields sent are changed. */
-  async messenger_update({ p_store_id, p_conversation_id, p_state, p_assigned_to, p_tags }, ctx) {
+  async messenger_update({ p_store_id, p_conversation_id, p_state, p_assigned_to, p_tags, p_bot_paused }, ctx) {
     await inboxAccess(ctx, p_store_id);
+    if (p_bot_paused !== undefined && typeof p_bot_paused !== 'boolean') throw fail('INVALID', 'Réglage invalide');
     const conv = await conversationOf(ctx, p_store_id, p_conversation_id);
     if (p_state !== undefined && !STATES.includes(p_state)) throw fail('STATE_INVALID', 'État inconnu');
     const tags = p_tags === undefined ? conv.tags : cleanTags(p_tags);
@@ -302,7 +264,9 @@ export default {
     const state = p_state ?? conv.state;
     await ctx.tx(async (t) => {
       await t.q(`UPDATE public.store_messenger_conversations SET state=CASE WHEN $2::boolean THEN $3 ELSE state END, assigned_to=CASE WHEN $4::boolean THEN $5::uuid ELSE assigned_to END,
-        tags=CASE WHEN $6::boolean THEN $7::text[] ELSE tags END, updated_at=now() WHERE id=$1`, [conv.id, p_state !== undefined, state, p_assigned_to !== undefined, assigned, p_tags !== undefined, tags]);
+        tags=CASE WHEN $6::boolean THEN $7::text[] ELSE tags END, 
+        -- Closing a chat ends the person's turn: the assistant may answer the next question again.
+        bot_paused=coalesce($8::boolean, CASE WHEN $2::boolean AND $3 = 'closed' THEN false ELSE bot_paused END), bot_due_at=CASE WHEN $8::boolean THEN NULL ELSE bot_due_at END, updated_at=now() WHERE id=$1`, [conv.id, p_state !== undefined, state, p_assigned_to !== undefined, assigned, p_tags !== undefined, tags, p_bot_paused ?? null]);
       if (assigned !== conv.assigned_to) await audit(t, ctx, p_store_id, 'conversation.assigned', conv.id, { from: conv.assigned_to, to: assigned });
       if (state !== conv.state) await audit(t, ctx, p_store_id, 'conversation.state', conv.id, { from: conv.state, to: state });
     });

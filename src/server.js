@@ -25,6 +25,7 @@ import { startExchangeRateWorker } from './lib/exchangeRates.js';
 import { startPushWorker } from './lib/pushWorker.js';
 import { startExperimentWorker } from './lib/experimentWorker.js';
 import { startMessengerWorker } from './lib/messengerStore.js';
+import { startAssistantWorker } from './lib/assistant.js';
 import { checkUnsubscribeToken } from './lib/marketing.js';
 import { startAccountErasureWorker } from './lib/accountErasure.js';
 import { startSubscriptionWorker } from './lib/subscriptionWorker.js';
@@ -219,6 +220,7 @@ if (isMain) {
   startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log, workerMs('PUSH_WORKER_MS', 30000));
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
   startMessengerWorker(log);
+  startAssistantWorker(log);
   startAccountErasureWorker(log);
   // Subscription lifecycle & retention: expire/renew inactive accounts, send 30-day deletion warnings,
   // and perform due retention deletions (soft-close + name reservation). Hourly by default.

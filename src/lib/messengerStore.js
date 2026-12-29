@@ -11,13 +11,13 @@ export const openJson = (ciphertext, iv, version) => decryptPaymentJson(cipherte
 
 /** Conversation projection returned to the website and the phone app. */
 export const CONVERSATION_COLUMNS = `c.id, c.channel, coalesce(c.customer_name, '') AS customer_name, c.customer_picture, c.last_message, c.last_message_at,
-  c.last_direction, c.last_customer_message_at, c.unread_count, c.linked_phone, c.state, c.assigned_to,
+  c.last_direction, c.last_customer_message_at, c.unread_count, c.linked_phone, c.state, c.assigned_to, c.bot_paused,
   (SELECT coalesce(nullif(p.full_name, ''), p.email) FROM public.profiles p WHERE p.id=c.assigned_to) AS assigned_name, c.tags,
   (SELECT count(*)::int FROM public.store_messenger_notes n WHERE n.conversation_id=c.id) AS notes_count`;
 // A reply Meta never confirmed (network cut, server restart) is shown as failed "UNCONFIRMED" instead of
 // pretending it was sent; a reply still in flight (< 2 min) reads as sent.
 const UNCONFIRMED = `(m.status = 'sending' AND (m.error = 'UNCONFIRMED' OR m.sent_at < now() - interval '2 minutes'))`;
-export const MESSAGE_COLUMNS = `m.id, m.direction, m.text, m.attachments, m.ad_product, m.sent_at,
+export const MESSAGE_COLUMNS = `m.by_bot, m.id, m.direction, m.text, m.attachments, m.ad_product, m.sent_at,
   CASE WHEN ${UNCONFIRMED} THEN 'failed' WHEN m.status = 'sending' THEN 'sent' ELSE m.status END AS status,
   CASE WHEN ${UNCONFIRMED} THEN 'UNCONFIRMED' ELSE m.error END AS error, m.author_name, m.client_key, (m.deleted_at IS NOT NULL) AS deleted,
   m.edited_at, m.reaction`;
@@ -78,6 +78,7 @@ export async function processPayload(db, body, cfg = messengerConfig()) {
         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING id`,
         [conn.store_id, conv.id, ev.mid, ev.direction, unsent ? null : ev.text, unsent ? '[]' : JSON.stringify(ev.attachments), ad && !unsent ? JSON.stringify(adJson(ad)) : null, ev.at, 'delivered', unsent ? new Date().toISOString() : null]);
       if (!inserted) continue; // duplicate delivery from Meta
+      const assistantOn = ev.direction === 'in' && !unsent && !!(await db.one('SELECT 1 FROM public.store_ai_settings WHERE store_id=$1 AND enabled', [conn.store_id]));
       const preview = unsent ? '—' : previewText(ev.text, ev.attachments);
       await db.q(`UPDATE public.store_messenger_conversations SET
           last_message = CASE WHEN last_message_at IS NULL OR $2 >= last_message_at THEN $3 ELSE last_message END,
@@ -88,8 +89,11 @@ export async function processPayload(db, body, cfg = messengerConfig()) {
           pending_ad = CASE WHEN $4 = 'in' THEN NULL ELSE pending_ad END,
           -- A customer who writes again always comes back to the open chats.
           state = CASE WHEN $4 = 'in' THEN 'open' ELSE state END,
+          -- A reply typed on Facebook means a person took over. A fresh customer message waits 2 s for the rest of a burst, then the assistant answers.
+          bot_paused = bot_paused OR $4 = 'out',
+          bot_due_at = CASE WHEN $4 = 'out' THEN NULL WHEN NOT bot_paused AND $5 AND $2 > now() - interval '1 hour' THEN now() + interval '2 seconds' ELSE bot_due_at END,
           updated_at = now()
-        WHERE id=$1`, [conv.id, ev.at, preview, ev.direction]);
+        WHERE id=$1`, [conv.id, ev.at, preview, ev.direction, assistantOn]);
       if (ev.direction === 'in') {
         // One alert when a chat goes from read to unread (a burst of messages alerts once, a new message after
         // the seller read the chat alerts again); carries no customer content.
