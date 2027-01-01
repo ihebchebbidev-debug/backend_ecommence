@@ -23,8 +23,8 @@ export default {
     const canView = await ctx.canViewCustomerData(p_store_id);
     const rows = await ctx.q(
       `SELECT c.id, c.name, c.phone, c.email, c.city, c.region, c.status, c.note, c.created_at, c.updated_at, c.store_id, c.tags, c.source,
-         ${PLAN_HIDDEN} AS plan_hidden
-       FROM public.clients c WHERE c.store_id = $1`,
+         a.orders, a.delivered, a.returned, a.last_order_at, a.grp, ${PLAN_HIDDEN} AS plan_hidden
+       FROM public.clients c LEFT JOIN public.client_activity($1) a ON a.client_id = c.id WHERE c.store_id = $1`,
       [p_store_id],
     );
     return rows.map((c) => ({ c, canView: canView && c.plan_hidden !== true })).map(({ c, canView }) => ({
@@ -41,6 +41,12 @@ export default {
       store_id: c.store_id,
       tags: c.tags,
       source: c.source,
+      // Hidden customers' orders are hidden too, so their group would be wrong: none is given.
+      customer_group: canView ? c.grp : null,
+      orders_count: canView ? c.orders ?? 0 : null,
+      delivered_count: canView ? c.delivered ?? 0 : null,
+      returned_count: canView ? c.returned ?? 0 : null,
+      last_order_at: canView ? c.last_order_at : null,
       customer_data_visible: canView,
     }));
   },

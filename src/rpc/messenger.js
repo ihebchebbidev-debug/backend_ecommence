@@ -13,11 +13,10 @@ import { deliverReply } from '../lib/messengerSend.js';
 import { createLogger } from '../lib/logger.js';
 import { audit } from '../lib/audit.js';
 import { cleanTags } from '../lib/clientIdentity.js';
-import { effectivePermission } from '../lib/rolePermissionDefaults.js';
+import { INBOX, assignees } from '../lib/inboxTeam.js';
 
 const log = createLogger('messenger');
 
-const INBOX = 'canManageCustomers';
 const SETTINGS = 'canManageSettings';
 const fail = (code, message, status = 400) => (status === 409 ? conflict(message || code, { code }) : badRequest(message || code, { code }));
 
@@ -42,14 +41,14 @@ function requireAvailable() {
 }
 
 async function statusOf(db, storeId) {
-  const c = await db.one(`SELECT page_id, page_name, page_picture, instagram_id, instagram_username, status, last_error, connected_at, notify_new_message
+  const c = await db.one(`SELECT page_id, page_name, page_picture, instagram_id, instagram_username, status, last_error, connected_at, notify_new_message, auto_assign
     FROM public.store_messenger_connections WHERE store_id=$1`, [storeId]);
   return {
     available: messengerConfig().available,
     connection: c ? {
       page_id: c.page_id, page_name: c.page_name, page_picture: c.page_picture,
       instagram: c.instagram_id ? { id: c.instagram_id, username: c.instagram_username || c.instagram_id } : null,
-      status: c.status, last_error: c.last_error, connected_at: c.connected_at, notify_new_message: c.notify_new_message,
+      status: c.status, last_error: c.last_error, connected_at: c.connected_at, notify_new_message: c.notify_new_message, auto_assign: c.auto_assign,
     } : null,
   };
 }
@@ -67,16 +66,6 @@ async function conversationOf(db, storeId, conversationId) {
 }
 const publicConversation = ({ page_id, customer_ref, ...c }) => c;
 const STATES = ['open', 'pending', 'closed'];
-/** Owner and active members who may use the inbox: the only people a chat can be given to. */
-async function assignees(ctx, storeId) {
-  const rows = await ctx.q(`SELECT DISTINCT ON (x.id) x.id, x.role, coalesce(nullif(p.full_name, ''), p.email) AS name, rp.permissions FROM (
-      SELECT user_id AS id, 'owner' AS role, 0 AS rank FROM public.platform_stores WHERE id=$1
-      UNION ALL SELECT user_id, role, 1 FROM public.store_members WHERE store_id=$1 AND deleted_at IS NULL AND coalesce(status,'') NOT IN ('pending','disabled','inactive','revoked','suspended')
-    ) x JOIN public.profiles p ON p.id=x.id AND p.status='active' AND p.deleted_at IS NULL AND p.suspended_at IS NULL
-    LEFT JOIN public.store_role_permissions rp ON rp.store_id=$1 AND rp.role=x.role ORDER BY x.id, x.rank`, [storeId]);
-  return rows.filter((r) => effectivePermission(r.role, r.permissions, INBOX)).map(({ id: userId, name, role }) => ({ id: userId, name, role }))
-    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
-}
 const NOTE_COLUMNS = 'n.id, n.body, n.author_name, n.author_user_id, n.created_at';
 const likeTerm = (s) => `%${s.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
 
@@ -164,10 +153,11 @@ export default {
     return statusOf(ctx, p_store_id);
   },
 
-  async messenger_settings_save({ p_store_id, p_notify_new_message }, ctx) {
+  /** Alerts and automatic sharing of new chats. Only the settings sent are changed. */
+  async messenger_settings_save({ p_store_id, p_notify_new_message, p_auto_assign }, ctx) {
     await settingsAccess(ctx, p_store_id);
-    if (typeof p_notify_new_message !== 'boolean') throw badRequest('Invalid notification setting');
-    const updated = await ctx.q('UPDATE public.store_messenger_connections SET notify_new_message=$2, updated_at=now() WHERE store_id=$1 RETURNING store_id', [p_store_id, p_notify_new_message]);
+    if ([p_notify_new_message, p_auto_assign].some((v) => v !== undefined && typeof v !== 'boolean') || (p_notify_new_message === undefined && p_auto_assign === undefined)) throw badRequest('Invalid notification setting');
+    const updated = await ctx.q('UPDATE public.store_messenger_connections SET notify_new_message=coalesce($2, notify_new_message), auto_assign=coalesce($3, auto_assign), updated_at=now() WHERE store_id=$1 RETURNING store_id', [p_store_id, p_notify_new_message ?? null, p_auto_assign ?? null]);
     if (!updated.length) throw fail('NOT_CONNECTED', 'Aucune Page connectée');
     return statusOf(ctx, p_store_id);
   },

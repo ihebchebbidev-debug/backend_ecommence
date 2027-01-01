@@ -24,6 +24,7 @@ import { startAutomationWorker } from './lib/automationWebhooks.js';
 import { startExchangeRateWorker } from './lib/exchangeRates.js';
 import { startPushWorker } from './lib/pushWorker.js';
 import { startExperimentWorker } from './lib/experimentWorker.js';
+import { startCarrierTrackingWorker } from './lib/carrierTracking.js';
 import { startMessengerWorker } from './lib/messengerStore.js';
 import { startAssistantWorker } from './lib/assistant.js';
 import { checkUnsubscribeToken } from './lib/marketing.js';
@@ -219,6 +220,7 @@ if (isMain) {
   startExchangeRateWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log);
   startPushWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), log, workerMs('PUSH_WORKER_MS', 30000));
   startExperimentWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log);
+  startCarrierTrackingWorker((sql, p) => pool.query(sql, p).then((r) => r.rows), tx, log, workerMs('CARRIER_TRACKING_WORKER_MS', 300000));
   startMessengerWorker(log);
   startAssistantWorker(log);
   startAccountErasureWorker(log);

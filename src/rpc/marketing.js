@@ -5,6 +5,7 @@ import { badRequest, forbidden } from '../lib/errors.js';
 import { id, permission } from '../lib/commerce.js';
 import { sendSmtp } from '../lib/messaging.js';
 import { sanitizeBlocks, renderEmail, renderText } from '../lib/emailBlocks.js';
+import { cleanAudience } from '../lib/marketingConsent.js';
 import { EMAIL_RE, SMTP_PORTS, phoneKey, tierFor, validSmtpHost, smtpOf, sellerSmtpReady } from '../lib/marketing.js';
 
 const PERM = 'canManageAutomations';
@@ -26,8 +27,22 @@ function campaign(v) {
   const name = String(v.name || '').trim().slice(0, 120);
   if (!name) throw badRequest('Nom requis');
   return { name, subject: String(v.subject || '').trim().slice(0, 200), preheader: String(v.preheader || '').trim().slice(0, 200),
-    accent: /^#[0-9a-f]{6}$/i.test(String(v.accent || '')) ? v.accent : '#15803d', blocks: sanitizeBlocks(v.blocks) };
+    accent: /^#[0-9a-f]{6}$/i.test(String(v.accent || '')) ? v.accent : '#15803d', blocks: sanitizeBlocks(v.blocks), audience: cleanAudience(v.audience) };
 }
+
+const ATTRIBUTION_DAYS = 7;
+/** Orders placed by a recipient in the days after the e-mail, each given to the last campaign received before it. */
+const RESULTS = `SELECT x.campaign_id, count(*)::int AS orders, coalesce(sum(x.amount) FILTER (WHERE x.same_currency), 0)::float8 AS amount, count(*) FILTER (WHERE x.status IN ('returned','rejected'))::int AS returned FROM (
+    SELECT DISTINCT ON (o.id) r.campaign_id, o.amount, o.status, coalesce(o.currency, s.currency) IS NOT DISTINCT FROM s.currency AS same_currency
+    FROM public.store_email_recipients r JOIN public.clients c ON c.store_id=r.store_id AND lower(btrim(c.email))=r.email
+      JOIN public.orders o ON o.store_id=r.store_id AND o.client_id=c.id AND o.created_at >= r.sent_at AND o.created_at < r.sent_at + make_interval(days => $2)
+      JOIN public.platform_stores s ON s.id=r.store_id
+    WHERE r.store_id=$1 AND r.sent_at IS NOT NULL AND o.deleted_at IS NULL AND o.status NOT IN ('abandoned','cancelled') AND o.quota_blocked IS DISTINCT FROM true
+    ORDER BY o.id, r.sent_at DESC) x GROUP BY x.campaign_id`;
+const audienceCount = async (db, storeId, audience) => {
+  const n = Object.fromEntries((await db.q('SELECT state, count(*)::int AS n FROM public.email_audience($1, $2::jsonb) GROUP BY state', [storeId, JSON.stringify(cleanAudience(audience))])).map((r) => [r.state, r.n]));
+  return { count: n.ok || 0, no_consent: n.no_consent || 0, unsubscribed: n.unsubscribed || 0, blocked: n.blocked || 0 };
+};
 
 export default {
   // ── Loyalty ────────────────────────────────────────────────────────────
@@ -114,12 +129,32 @@ export default {
   async email_marketing_overview({ p_store_id }, ctx) {
     await permission(ctx, p_store_id, PERM);
     const s = await ctx.one('SELECT smtp_host, smtp_port, smtp_secure, smtp_user, from_email, from_name, verified_at, (smtp_pass <> \'\') AS has_password FROM public.store_email_settings WHERE store_id=$1', [p_store_id]);
-    const campaigns = await ctx.q('SELECT id, name, subject, preheader, accent, blocks, status, total, sent_count, failed_count, last_error, sent_at, created_at, updated_at FROM public.store_email_campaigns WHERE store_id=$1 ORDER BY created_at DESC LIMIT 100', [p_store_id]);
+    const campaigns = await ctx.q('SELECT id, name, subject, preheader, accent, blocks, status, total, sent_count, failed_count, last_error, sent_at, created_at, updated_at, audience, scheduled_at FROM public.store_email_campaigns WHERE store_id=$1 ORDER BY created_at DESC LIMIT 100', [p_store_id]);
     const aud = await ctx.one(`SELECT count(DISTINCT lower(trim(c.email)))::int AS n FROM public.clients c
       WHERE c.store_id=$1 AND c.email ~* '^[^\\s@<>"]+@[^\\s@<>"]+\\.[^\\s@<>"]+$'
         AND NOT EXISTS (SELECT 1 FROM public.store_email_unsubscribes u WHERE u.store_id=c.store_id AND u.email=lower(trim(c.email)))`, [p_store_id]);
     const shop = await ctx.one('SELECT store_name, slug, store_domain FROM public.platform_stores WHERE id=$1', [p_store_id]);
-    return { settings: s || null, ready: !!(s && s.has_password && s.smtp_host), campaigns, audience: aud?.n ?? 0, shop };
+    const [results, reach, box] = await Promise.all([ctx.q(RESULTS, [p_store_id, ATTRIBUTION_DAYS]), audienceCount(ctx, p_store_id, {}),
+      ctx.one('SELECT marketing_optin, require_email FROM public.checkout_settings WHERE store_id=$1', [p_store_id])]);
+    const byId = new Map(results.map(({ campaign_id, ...r }) => [campaign_id, r]));
+    return { settings: s || null, ready: !!(s && s.has_password && s.smtp_host), campaigns: campaigns.map((c) => ({ ...c, results: c.status === 'draft' || c.status === 'scheduled' ? null : byId.get(c.id) || { orders: 0, amount: 0, returned: 0 } })),
+      audience: reach.count, reach: { ...reach, with_email: aud?.n ?? 0 }, attribution_days: ATTRIBUTION_DAYS,
+      checkout: { optin: box?.marketing_optin ?? false, asks_email: box?.require_email ?? false }, shop };
+  },
+
+  /** How many people a campaign would reach, and how many are left out and why. */
+  async email_audience_preview({ p_store_id, p_audience }, ctx) {
+    await permission(ctx, p_store_id, PERM);
+    return audienceCount(ctx, p_store_id, p_audience);
+  },
+
+  /** Shows (or hides) the "receive offers" box under the e-mail field of the shop's checkout. */
+  async email_optin_save({ p_store_id, p_enabled }, ctx) {
+    await permission(ctx, p_store_id, PERM);
+    if (typeof p_enabled !== 'boolean') throw badRequest('Réglage invalide');
+    const row = await ctx.one(`INSERT INTO public.checkout_settings (store_id, marketing_optin) VALUES ($1,$2)
+      ON CONFLICT (store_id) DO UPDATE SET marketing_optin=EXCLUDED.marketing_optin, updated_at=now() RETURNING marketing_optin, require_email`, [p_store_id, p_enabled]);
+    return { optin: row.marketing_optin, asks_email: row.require_email };
   },
 
   async email_settings_save({ p_store_id, p_settings }, ctx) {
@@ -167,16 +202,16 @@ export default {
   async email_campaign_save({ p_store_id, p_id = null, p_campaign }, ctx) {
     await permission(ctx, p_store_id, PERM);
     const c = campaign(p_campaign);
-    const vals = [p_store_id, c.name, c.subject, c.preheader, c.accent, JSON.stringify(c.blocks)];
+    const vals = [p_store_id, c.name, c.subject, c.preheader, c.accent, JSON.stringify(c.blocks), JSON.stringify(c.audience)];
     if (p_id) {
-      const row = await ctx.one(`UPDATE public.store_email_campaigns SET name=$2, subject=$3, preheader=$4, accent=$5, blocks=$6::jsonb, updated_at=now()
-        WHERE id=$7 AND store_id=$1 AND status='draft' RETURNING *`, [...vals, id(p_id)]);
+      const row = await ctx.one(`UPDATE public.store_email_campaigns SET name=$2, subject=$3, preheader=$4, accent=$5, blocks=$6::jsonb, audience=$7::jsonb, updated_at=now()
+        WHERE id=$8 AND store_id=$1 AND status='draft' RETURNING *`, [...vals, id(p_id)]);
       if (!row) throw forbidden('Seuls les brouillons peuvent être modifiés');
       return row;
     }
     const n = await ctx.one('SELECT count(*)::int AS n FROM public.store_email_campaigns WHERE store_id=$1', [p_store_id]);
     if ((n?.n ?? 0) >= MAX_CAMPAIGNS) throw badRequest(`Maximum ${MAX_CAMPAIGNS} campagnes`);
-    return ctx.one(`INSERT INTO public.store_email_campaigns(store_id, name, subject, preheader, accent, blocks) VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *`, vals);
+    return ctx.one(`INSERT INTO public.store_email_campaigns(store_id, name, subject, preheader, accent, blocks, audience) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb) RETURNING *`, vals);
   },
 
   async email_campaign_delete({ p_store_id, p_id }, ctx) {
@@ -203,24 +238,35 @@ export default {
     }
   },
 
-  /** Queues a draft for every shop customer with an email who has not unsubscribed. */
-  async email_campaign_send({ p_store_id, p_id }, ctx) {
+  /** Sends a draft to the people of its audience who agreed, now or at p_at. */
+  async email_campaign_send({ p_store_id, p_id, p_at = null }, ctx) {
     await permission(ctx, p_store_id, PERM);
     const s = await ctx.one('SELECT * FROM public.store_email_settings WHERE store_id=$1', [p_store_id]);
     if (!sellerSmtpReady(s) || !s.verified_at) throw badRequest('Testez votre SMTP avec succès avant d’envoyer une campagne');
+    const at = p_at ? new Date(p_at) : null;
+    if (at && (!Number.isFinite(at.getTime()) || at.getTime() < Date.now() + 60_000 || at.getTime() > Date.now() + 366 * 86_400_000)) throw badRequest('Choisissez une date à venir, dans l’année', { code: 'BAD_DATE' });
     return ctx.tx(async (t) => {
       const c = await t.one(`SELECT * FROM public.store_email_campaigns WHERE id=$1 AND store_id=$2 FOR UPDATE`, [id(p_id), p_store_id]);
       if (!c) throw badRequest('Campagne introuvable');
       if (c.status !== 'draft') throw badRequest('Cette campagne a déjà été envoyée');
       if (!c.subject || !sanitizeBlocks(c.blocks).length) throw badRequest('Ajoutez un objet et au moins un bloc');
+      if (at) {
+        const row = await t.one(`UPDATE public.store_email_campaigns SET status='scheduled', scheduled_at=$2, updated_at=now() WHERE id=$1 RETURNING scheduled_at`, [c.id, at]);
+        return { queued: 0, scheduled_at: row.scheduled_at };
+      }
       const rows = await t.q(`INSERT INTO public.store_email_recipients(campaign_id, store_id, email, name)
-        SELECT $1, $2, lower(trim(c.email)), max(c.name) FROM public.clients c
-        WHERE c.store_id=$2 AND c.email ~* '^[^\\s@<>"]+@[^\\s@<>"]+\\.[^\\s@<>"]+$'
-          AND NOT EXISTS (SELECT 1 FROM public.store_email_unsubscribes u WHERE u.store_id=$2 AND u.email=lower(trim(c.email)))
-        GROUP BY lower(trim(c.email)) ON CONFLICT DO NOTHING RETURNING id`, [c.id, p_store_id]);
-      if (!rows.length) throw badRequest('Aucun client avec une adresse e-mail');
+        SELECT $1, $2, a.email, coalesce(a.name, '') FROM public.email_audience($2, $3::jsonb) a WHERE a.state='ok' ON CONFLICT DO NOTHING RETURNING id`, [c.id, p_store_id, JSON.stringify(c.audience || {})]);
+      if (!rows.length) throw badRequest('Aucun client de cette audience n’a accepté de recevoir vos offres', { code: 'NO_AUDIENCE' });
       await t.q(`UPDATE public.store_email_campaigns SET status='sending', total=$2, updated_at=now() WHERE id=$1`, [c.id, rows.length]);
       return { queued: rows.length };
     });
+  },
+
+  /** Back to a draft, as long as sending has not started. */
+  async email_campaign_unschedule({ p_store_id, p_id }, ctx) {
+    await permission(ctx, p_store_id, PERM);
+    const row = await ctx.one(`UPDATE public.store_email_campaigns SET status='draft', scheduled_at=NULL, updated_at=now() WHERE id=$1 AND store_id=$2 AND status='scheduled' RETURNING id, status`, [id(p_id), p_store_id]);
+    if (!row) throw badRequest('L’envoi a déjà commencé', { code: 'NOT_SCHEDULED' });
+    return row;
   },
 };

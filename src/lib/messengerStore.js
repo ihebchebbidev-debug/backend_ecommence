@@ -1,4 +1,5 @@
 // Messenger & Instagram persistence: webhook processing, token storage and the retry worker.
+import { shareChat } from './inboxTeam.js';
 import { q as dbq, one as dbone, tx as dbtx } from '../db.js';
 import { decryptPaymentJson, encryptPaymentJson } from '../functions/_shared/paymentCrypto.js';
 import { adJson, historyAttachments, messengerConfig, parseWebhook, previewText } from './messenger.js';
@@ -95,6 +96,7 @@ export async function processPayload(db, body, cfg = messengerConfig()) {
           updated_at = now()
         WHERE id=$1`, [conv.id, ev.at, preview, ev.direction, assistantOn]);
       if (ev.direction === 'in') {
+        if (conn.auto_assign && !conv.assigned_to) await shareChat(db, conn.store_id, conv.id);
         // One alert when a chat goes from read to unread (a burst of messages alerts once, a new message after
         // the seller read the chat alerts again); carries no customer content.
         if (conn.notify_new_message && Number(conv.unread_count || 0) === 0) {

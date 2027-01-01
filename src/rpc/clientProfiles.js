@@ -5,6 +5,7 @@ import { badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
 import { id, permission } from '../lib/commerce.js';
 import { audit } from '../lib/audit.js';
 import { cleanTags } from '../lib/clientIdentity.js';
+import { addressReliability, marketingState, recordMarketing } from '../lib/marketingConsent.js';
 import { PLAN_HIDDEN, maskName, maskPhone } from './clients.js';
 
 const PERMISSION = 'canManageCustomers';
@@ -31,14 +32,14 @@ async function profile(ctx, storeId, clientId) {
     id: c.id, name: visible ? c.name : maskName(c.name), phone: visible ? c.phone : maskPhone(c.phone), email: visible ? c.email : null,
     status: c.status || 'active', source: c.source, tags: c.tags, created_at: c.created_at, customer_data_visible: visible,
   };
-  if (!visible) return { client: base, identities: [], channels: [], stats: null, timeline: [], merges: [] };
+  if (!visible) return { client: base, identities: [], channels: [], stats: null, group: null, addresses: [], marketing: null, timeline: [], merges: [] };
   const identities = await identitiesOf(ctx, c.id);
   const phones = [...new Set([c.phone_key, ...identities.filter((i) => i.kind === 'phone').map((i) => i.match_key)].filter(Boolean))];
   // Orders linked to the client or placed with one of its numbers; carts never finished are not orders.
   const mine = `o.store_id=$1 AND o.deleted_at IS NULL AND o.status IS DISTINCT FROM 'abandoned' AND o.quota_blocked IS DISTINCT FROM true
     AND (o.client_id=$2 OR (o.client_id IS NULL AND public.client_phone_key(o.client_phone) = ANY($3::text[])))`;
   const args = [storeId, c.id, phones];
-  const [stats, orders, changes, chats, merges] = await Promise.all([
+  const [stats, orders, changes, chats, merges, activity, places, marketing] = await Promise.all([
     ctx.one(`SELECT count(*)::int AS orders, count(*) FILTER (WHERE o.status='delivered')::int AS delivered,
         count(*) FILTER (WHERE o.status IN ('returned','rejected'))::int AS returned,
         coalesce(sum(o.amount) FILTER (WHERE o.status='delivered' AND coalesce(o.currency, s.currency) IS NOT DISTINCT FROM s.currency), 0)::float8 AS delivered_total
@@ -50,6 +51,9 @@ async function profile(ctx, storeId, clientId) {
       WHERE m.store_id=$1 AND m.last_message_at IS NOT NULL AND public.client_phone_key(m.linked_phone) = ANY($2::text[]) ORDER BY m.last_message_at DESC LIMIT 20`, [storeId, phones]),
     ctx.q(`SELECT g.id, g.removed->>'name' AS name, g.proof, g.created_at AS at, (g.removed IS NOT NULL AND g.created_at > now() - make_interval(days => $2)) AS can_undo
       FROM public.store_client_merges g WHERE g.kept_id=$1 AND g.undone_at IS NULL ORDER BY g.created_at DESC LIMIT 20`, [c.id, UNDO_DAYS]),
+    ctx.one('SELECT grp FROM public.client_activity($1) WHERE client_id=$2', [storeId, c.id]),
+    ctx.q(`SELECT o.address, o.city, o.status FROM public.orders o WHERE ${mine} ORDER BY o.created_at DESC LIMIT 200`, args),
+    marketingState(ctx, storeId, c.email),
   ]);
   const timeline = [
     ...orders.map((o) => ({ kind: 'order', at: o.at, order_id: o.id, order_number: o.order_number, amount: o.amount, currency: o.currency, status: o.status })),
@@ -58,7 +62,7 @@ async function profile(ctx, storeId, clientId) {
     ...merges.map((g) => ({ kind: 'merge', at: g.at, merge_id: g.id, name: g.name })),
     ...(c.created_at ? [{ kind: 'client_created', at: c.created_at, source: c.source }] : []),
   ].filter((e) => e.at).sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 80);
-  return { client: base, identities: identities.map(({ kind, value }) => ({ kind, value })), channels: [...new Set(chats.map((m) => m.channel))], stats, timeline, merges };
+  return { client: base, identities: identities.map(({ kind, value }) => ({ kind, value })), channels: [...new Set(chats.map((m) => m.channel))], stats, group: activity?.grp ?? null, addresses: addressReliability(places), marketing, timeline, merges };
 }
 
 export default {
@@ -82,6 +86,24 @@ export default {
     const row = await ctx.one('UPDATE public.clients SET tags=$3::text[], updated_at=now() WHERE id=$1 AND store_id=$2 RETURNING id, tags', [id(p_client_id), p_store_id, cleanTags(p_tags)]);
     if (!row) throw notFound('Client introuvable', { code: 'CLIENT_NOT_FOUND' });
     return row;
+  },
+
+  /** The team notes that a client agreed (or no longer agrees) to receive offers by e-mail. */
+  async client_set_marketing({ p_store_id, p_client_id, p_accepted }, ctx) {
+    await permission(ctx, p_store_id, PERMISSION);
+    if (typeof p_accepted !== 'boolean') throw badRequest('Réglage invalide');
+    const c = await clientOf(ctx, p_store_id, p_client_id);
+    if (!(await ctx.canViewCustomerData(p_store_id)) || c.plan_hidden) throw forbidden('Données clients masquées', { code: 'CUSTOMER_DATA_LOCKED' });
+    const email = emailKey(c.email);
+    if (!email) throw badRequest('Ce client n’a pas d’adresse e-mail', { code: 'NO_EMAIL' });
+    const before = await marketingState(ctx, p_store_id, email);
+    if (before === 'unsubscribed' && p_accepted) throw conflict('Ce client s’est désinscrit lui-même', { code: 'UNSUBSCRIBED' });
+    if (p_accepted !== (before === 'accepted')) await ctx.tx(async (t) => {
+      if (p_accepted) await recordMarketing(t, p_store_id, { email }, { source: 'team', userId: ctx.userId });
+      else await t.q('UPDATE public.store_marketing_consents SET withdrawn_at=now() WHERE store_id=$1 AND email=$2 AND withdrawn_at IS NULL', [p_store_id, email]);
+      await audit(t, ctx, p_store_id, p_accepted ? 'client.offers_on' : 'client.offers_off', c.id);
+    });
+    return { id: c.id, marketing: await marketingState(ctx, p_store_id, email) };
   },
 
   /** Records sharing a phone or an email. Only these can be merged: a similar name proves nothing. */

@@ -5,6 +5,7 @@ import { parseLimits, limitViolation, LIMIT_KEYS } from '../lib/protection.js';
 import { createHash } from 'node:crypto';
 import { badRequest, forbidden } from '../lib/errors.js';
 import { id, text, phone, couponCode, priceCheckout, major, permission } from '../lib/commerce.js';
+import { checkoutMarketing, recordMarketing } from '../lib/marketingConsent.js';
 import { cleanCheckoutAnswers, answersAsNotes } from '../lib/checkoutExtras.js';
 import { checkoutConsent, recordCheckoutConsent } from '../lib/metaCheckoutConsent.js';
 import { captureAbandoned } from '../lib/abandonedCheckout.js';
@@ -451,6 +452,7 @@ export default {
     const print = (number) => createHash('sha256').update(JSON.stringify([items, code, number])).digest('hex');
     const fingerprint = print(tel), typedFingerprint = print(client.phone);
     const adConsent = checkoutConsent(args.p_ad_match_consent, client.email);
+    const offers = checkoutMarketing(args.p_marketing_consent, client.email);
 
     const BLOCKED = Symbol('blocked');
     const result = await ctx.tx(async (t) => {
@@ -580,6 +582,7 @@ export default {
       );
 
       await recordCheckoutConsent(t, order.id, p_store_id, adConsent);
+      await recordMarketing(t, p_store_id, offers, { orderId: order.id });
       await recordOrderExperiment(t, order.id, quote);
       // The capture's basket preview is replaced by the priced, stock-reserving lines below.
       if (abandoned) await t.q('DELETE FROM public.order_items WHERE order_id = $1', [order.id]);

@@ -69,6 +69,14 @@ export const unsubscribeUrl = (recipientId) => `${config.publicUrl}/email-unsubs
 
 /** Sends a batch of pending campaign emails through each shop's own SMTP. */
 export async function processCampaigns(q, log, batch = 40) {
+  // Scheduled campaigns whose time has come: the audience is read now, so late agreements and refusals count.
+  await q(`WITH due AS (
+      UPDATE public.store_email_campaigns SET status='sending', updated_at=now() WHERE id IN (
+        SELECT id FROM public.store_email_campaigns WHERE status='scheduled' AND scheduled_at <= now() ORDER BY scheduled_at LIMIT 5 FOR UPDATE SKIP LOCKED)
+      RETURNING id, store_id, audience)
+    INSERT INTO public.store_email_recipients(campaign_id, store_id, email, name)
+      SELECT due.id, due.store_id, a.email, coalesce(a.name, '') FROM due CROSS JOIN LATERAL public.email_audience(due.store_id, due.audience) a WHERE a.state='ok'
+    ON CONFLICT DO NOTHING`);
   // Claim the batch first (a 15-minute lease; rows locked by another server are skipped), so two
   // servers never email the same person; a crash mid-batch retries once the lease runs out.
   const rows = await q(`WITH due AS (
@@ -80,7 +88,8 @@ export async function processCampaigns(q, log, batch = 40) {
       RETURNING id)
     SELECT r.id, r.email, r.name, r.attempts, r.campaign_id, c.subject, c.preheader, c.accent, c.blocks, s.store_name,
       es.smtp_host, es.smtp_port, es.smtp_secure, es.smtp_user, es.smtp_pass, es.from_email, es.from_name,
-      EXISTS (SELECT 1 FROM public.store_email_unsubscribes u WHERE u.store_id = r.store_id AND u.email = r.email) AS unsubscribed
+      EXISTS (SELECT 1 FROM public.store_email_unsubscribes u WHERE u.store_id = r.store_id AND u.email = r.email) AS unsubscribed,
+      EXISTS (SELECT 1 FROM public.store_marketing_consents k WHERE k.store_id = r.store_id AND k.email = r.email AND k.withdrawn_at IS NULL) AS consented
     FROM due
     JOIN public.store_email_recipients r ON r.id = due.id
     JOIN public.store_email_campaigns c ON c.id = r.campaign_id
@@ -93,8 +102,9 @@ export async function processCampaigns(q, log, batch = 40) {
     AND NOT EXISTS (SELECT 1 FROM public.store_email_recipients r WHERE r.campaign_id = c.id AND r.sent_at IS NULL AND r.attempts < $1)`, [MAX_EMAIL_ATTEMPTS])).map((c) => c.id));
   for (const r of rows) {
     touched.add(r.campaign_id);
-    if (r.unsubscribed || !sellerSmtpReady(r)) {
-      await q('UPDATE public.store_email_recipients SET attempts=$2, error=$3 WHERE id=$1', [r.id, MAX_EMAIL_ATTEMPTS, r.unsubscribed ? 'unsubscribed' : 'smtp_not_configured']);
+    // Checked again at the last moment: someone may have refused after the campaign was queued.
+    if (r.unsubscribed || !r.consented || !sellerSmtpReady(r)) {
+      await q('UPDATE public.store_email_recipients SET attempts=$2, error=$3 WHERE id=$1', [r.id, MAX_EMAIL_ATTEMPTS, r.unsubscribed ? 'unsubscribed' : !r.consented ? 'no_consent' : 'smtp_not_configured']);
       continue;
     }
     const link = unsubscribeUrl(r.id);
@@ -108,6 +118,7 @@ export async function processCampaigns(q, log, batch = 40) {
   }
   for (const id of touched) {
     await q(`UPDATE public.store_email_campaigns c SET
+        total = (SELECT count(*) FROM public.store_email_recipients WHERE campaign_id = c.id),
         sent_count = (SELECT count(*) FROM public.store_email_recipients WHERE campaign_id = c.id AND sent_at IS NOT NULL),
         failed_count = (SELECT count(*) FROM public.store_email_recipients WHERE campaign_id = c.id AND sent_at IS NULL AND attempts >= $2),
         last_error = (SELECT error FROM public.store_email_recipients WHERE campaign_id = c.id AND error IS NOT NULL ORDER BY attempts DESC LIMIT 1),

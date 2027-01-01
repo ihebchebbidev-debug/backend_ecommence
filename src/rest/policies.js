@@ -208,6 +208,7 @@ export const policies = {
   // Merges and extra contacts bypass per-client masking, so only rpc/clientProfiles.js reads them.
   store_client_merges: denied(),
   store_client_identities: denied(),
+  store_marketing_consents: denied(),
   // MCP access tokens are secrets (hashes); managed only via the mcp_* RPCs, never over generic REST.
   mcp_access_tokens: denied(),
 };
