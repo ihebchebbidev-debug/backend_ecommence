@@ -38,3 +38,4 @@
 - Carrier statuses are followed by `lib/carrierTracking.js` (leased rows, about 2 h per parcel, back-off to 16 h, 45 days at most) through the same code as the manual refresh; closed orders, test mode and switched-off carriers are never touched, so a late carrier answer cannot reopen an order.
 - New unassigned chats are shared out by `lib/inboxTeam.js` only when the shop turned it on, to active members allowed to use the inbox with the fewest open chats; a chat already assigned is never moved.
 - `npm run test:rules` runs every database-free `tests/*.test.mjs`; run it with the `test:*` suites before publishing, because tests outside a script went stale unnoticed.
+- Deleting a category only un-categorises its products and sub-categories (category_safety.sql, ON DELETE SET NULL); never restore a cascade there, because the seller screens promise products are kept.

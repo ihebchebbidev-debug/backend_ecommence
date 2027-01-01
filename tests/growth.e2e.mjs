@@ -231,6 +231,20 @@ if (!process.env.DATABASE_URL) {
     await sql('UPDATE public.delivery_providers SET is_active=false WHERE id=$1', [prov.id]); await again(); assert.deepEqual(asked, []);
   });
 
+  test('deleting a category keeps its products and sub-categories', async () => {
+    const mk = async (name, parent = null) => (await sql('INSERT INTO public.categories (store_id, name, slug, parent_id) VALUES ($1,$2,$3,$4) RETURNING id', [shopA, name, `${name}-${crypto.randomUUID()}`, parent]))[0].id;
+    const parent = await mk('parent'), child = await mk('child', parent), item = await product(), sub = await product();
+    await sql('UPDATE public.products SET category_id=$2 WHERE id=$1', [item, parent]); await sql('UPDATE public.products SET category_id=$2 WHERE id=$1', [sub, child]);
+    const path = `/rest/v1/categories?id=eq.${parent}&store_id=eq.${shopA}`;
+    await call(path, { method: 'DELETE', token: stranger.token });
+    assert.equal((await sql('SELECT count(*)::int AS n FROM public.categories WHERE id=$1', [parent]))[0].n, 1, 'another shop cannot delete it');
+    const gone = await call(path, { method: 'DELETE', token: owner.token });
+    assert.ok(gone.status < 300, JSON.stringify(gone.body));
+    assert.deepEqual(await sql('SELECT category_id FROM public.products WHERE id=$1', [item]), [{ category_id: null }]);
+    assert.deepEqual(await sql('SELECT parent_id FROM public.categories WHERE id=$1', [child]), [{ parent_id: null }]);
+    assert.deepEqual(await sql('SELECT category_id FROM public.products WHERE id=$1', [sub]), [{ category_id: child }]);
+  });
+
   test('another shop, a member without access and signed-out visitors reach nothing', async () => {
     const mine = await client({ name: 'Z', phone: '28000001', email: 'z@example.com' }), c = await campaign();
     for (const [fn, args] of [['client_set_marketing', { p_client_id: mine, p_accepted: true }], ['email_audience_preview', {}], ['email_optin_save', { p_enabled: true }], ['email_campaign_unschedule', { p_id: c.id }], ['email_campaign_send', { p_id: c.id }]]) {
