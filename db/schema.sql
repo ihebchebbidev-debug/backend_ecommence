@@ -134,6 +134,8 @@ CREATE TABLE IF NOT EXISTS public.categories (
   "store_id"                         uuid,
   CONSTRAINT categories_pkey PRIMARY KEY ("id")
 );
+-- Already on the live database; added here so a fresh install matches it (the phone app reads "active").
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS "name_ar" text, ADD COLUMN IF NOT EXISTS "name_fr" text, ADD COLUMN IF NOT EXISTS "active" boolean;
 
 -- ---------------------------------------------------------------------
 -- checkout_settings (10 columns)

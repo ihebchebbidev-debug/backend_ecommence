@@ -139,8 +139,8 @@ if (!process.env.DATABASE_URL) {
     const [stored] = await sql('SELECT result FROM public.auth_google_handoffs ORDER BY created_at DESC LIMIT 1');
     assert.ok(!JSON.stringify(stored.result).includes('access_token'), 'no session is parked');
     assert.equal((await call('/auth/v1/google/redeem', { method: 'POST', body: { code: h.body.code, verifier: crypto.randomBytes(32).toString('base64url') } })).body.code, 'google_handoff_invalid');
-    // A wrong verifier burns the code.
-    assert.equal((await call('/auth/v1/google/redeem', { method: 'POST', body: { code: h.body.code, verifier } })).body.code, 'google_handoff_invalid');
+    // A wrong verifier opens nothing and does not lock out the phone that holds the real one.
+    assert.equal((await call('/auth/v1/google/redeem', { method: 'POST', body: { code: h.body.code, verifier } })).body.status, 'signed_in');
 
     const h2 = await call('/auth/v1/google/handoff', { method: 'POST', body: { token: clerkToken('user_existing'), challenge } });
     const ok = await call('/auth/v1/google/redeem', { method: 'POST', body: { code: h2.body.code, verifier } });

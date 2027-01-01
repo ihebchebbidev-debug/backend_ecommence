@@ -16,7 +16,7 @@ before(async () => {
   db = new PGlite();
   await db.exec(`CREATE TABLE platform_stores(id uuid PRIMARY KEY,status text,deleted_at timestamptz,internal_notes text,currency text,subscription_plan text);
     CREATE TABLE products(id uuid PRIMARY KEY,store_id uuid,status text,name text,cost numeric,delivery_cost numeric);
-    CREATE TABLE orders(id uuid PRIMARY KEY,store_id uuid,product_id uuid,client_name text,client_phone text,address text);
+    CREATE TABLE orders(id uuid PRIMARY KEY,store_id uuid,product_id uuid,client_name text,client_phone text,address text,quota_blocked boolean DEFAULT false);
     CREATE TABLE store_plan_usage(order_id uuid,commission_status text);
     CREATE TABLE product_bundles(id uuid DEFAULT gen_random_uuid(),product_id uuid,price numeric);
     CREATE TABLE product_options(id uuid DEFAULT gen_random_uuid(),product_id uuid,name text,values jsonb,value_details jsonb,sort_order integer);
